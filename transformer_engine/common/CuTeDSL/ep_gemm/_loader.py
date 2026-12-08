@@ -16,6 +16,7 @@ import tvm_ffi
 
 from ... import MOE_OVERLAP_MIN_CUDNN_FRONTEND, cudnn_frontend_supports_moe_overlap
 from ..utils import device_compute_capability, tvm_ffi_function
+from ._dynamic_rows import flat_row_extent
 
 logger = logging.getLogger(__name__)
 
@@ -126,10 +127,12 @@ def fake_tensor(dtype, shape, order, align):
 
 def rows_view(t, rows, cols):
     """Row-major [rows, cols] operand as the kernel's (rows, cols, 1) tensor."""
+    import cutlass  # pylint: disable=import-outside-toplevel
     from cutlass import cute  # pylint: disable=import-outside-toplevel
 
+    stride_rows = rows if isinstance(rows, int) else cutlass.Int64(rows)
     return cute.make_tensor(
-        t.iterator, cute.make_layout((rows, cols, 1), stride=(cols, 1, rows * cols))
+        t.iterator, cute.make_layout((rows, cols, 1), stride=(cols, 1, stride_rows * cols))
     )
 
 
@@ -164,10 +167,13 @@ def dprob_n_slots(n):
 
 def slots_view(slots, rows, n_slots):
     """[rows * n_slots] slots as the kernel's (rows, n_slots, 1) tensor."""
+    import cutlass  # pylint: disable=import-outside-toplevel
     from cutlass import cute  # pylint: disable=import-outside-toplevel
 
+    stride_rows = rows if isinstance(rows, int) else cutlass.Int64(rows)
     return cute.make_tensor(
-        slots.iterator, cute.make_layout((rows, n_slots, 1), stride=(n_slots, 1, rows * n_slots))
+        slots.iterator,
+        cute.make_layout((rows, n_slots, 1), stride=(n_slots, 1, stride_rows * n_slots)),
     )
 
 
@@ -182,7 +188,9 @@ def scale_fake(rows, cols):
     """Fake E8M0 scales of a [rows, cols] MXFP8 operand, compact or GEMM-swizzled."""
     import cutlass  # pylint: disable=import-outside-toplevel
 
-    return fake_tensor(cutlass.Float8E8M0FNU, (rows * cols // SF_VEC_SIZE,), (0,), 16)
+    return fake_tensor(
+        cutlass.Float8E8M0FNU, (flat_row_extent(rows, cols // SF_VEC_SIZE),), (0,), 16
+    )
 
 
 def blockscaled_kwargs(num_experts):

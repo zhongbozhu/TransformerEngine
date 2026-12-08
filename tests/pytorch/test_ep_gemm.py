@@ -103,6 +103,10 @@ def _run_gemm(rows_per_expert, rows_alignment, mxfp8, tail_clusters, device_layo
     d_cols = n // 2
     c = torch.zeros(rows, n, dtype=torch.bfloat16, device=device)
     d = torch.zeros(rows, d_cols, dtype=dtype, device=device)
+    # The public query canonicalizes scheduler capacity in dynamic-row mode.
+    from transformer_engine.common.CuTeDSL.ep_gemm._dynamic_rows import canonical_config
+
+    cfg = canonical_config(cfg)
     ws_bytes = dispatch_gemm.workspace_layout(cfg)[0]
     workspace = torch.zeros(ws_bytes, dtype=torch.uint8, device=device)
     _, counter_offset, signal_offset, _ = dispatch_gemm.workspace_layout(cfg)
@@ -226,19 +230,34 @@ def test_combine_gemm_matches_reference(backward, mxfp8):
     assert torch.count_nonzero(d[used:]) == 0
 
 
-def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class=None):
+def _run_wgrad(
+    rows_per_expert,
+    mxfp8,
+    fp32_out,
+    accumulate,
+    n=512,
+    kernel_class=None,
+    routed_tokens=None,
+    weight_grad_target=None,
+    kernel_module=None,
+    name_suffix="",
+    m=256,
+):
     """Launch the weight gradient over padded slabs and return (grad, x, init, weight_grad) with
     MXFP8 operands at unit scales in float32. ``weight_grad[e] = grad[e]^T @ x[e]``, written or
     added to ``init``. With ``kernel_class``, the configuration must build that kernel."""
     device = torch.device("cuda")
-    m, experts = 256, len(rows_per_expert)
+    experts = len(rows_per_expert)
+    module = wgrad_gemm if kernel_module is None else kernel_module
     rows = sum(rows_per_expert) + TILE  # spare tile: the capacity exceeds the rows in use
-    routed = sum(rows_per_expert)
+    routed = sum(rows_per_expert) if routed_tokens is None else routed_tokens
     args = (rows, m, n, experts, 8, fp32_out, accumulate, False, 0, mxfp8, TILE, routed)
     if kernel_class is not None:
-        assert isinstance(wgrad_gemm.build_kernel(wgrad_gemm._config(*args)), kernel_class)
-    name = f"test_ep_wgrad_{rows}_{n}_{int(mxfp8)}_{int(fp32_out)}_{int(accumulate)}"
-    assert wgrad_gemm.get_ep_wgrad_function(name, *args)
+        assert isinstance(module.build_kernel(module._config(*args)), kernel_class)
+    name = (
+        f"test_ep_wgrad_{rows}_{m}_{n}_{int(mxfp8)}_{int(fp32_out)}_{int(accumulate)}{name_suffix}"
+    )
+    assert module.get_ep_wgrad_function(name, *args)
     launch = tvm_ffi.get_global_func(name)
 
     gen = torch.Generator(device=device).manual_seed(7)
@@ -256,9 +275,15 @@ def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class
     init = torch.pow(2.0, (torch.arange(experts * m * n, device=device) % 3 - 1).float()).reshape(
         experts, m, n
     )
-    weight_grad = (init if accumulate else torch.zeros_like(init)).to(out_dtype, copy=True)
+    if weight_grad_target is None:
+        weight_grad = (init if accumulate else torch.zeros_like(init)).to(out_dtype, copy=True)
+    else:
+        assert accumulate and weight_grad_target.shape == init.shape
+        assert weight_grad_target.dtype == out_dtype
+        weight_grad = weight_grad_target
+        init = weight_grad.detach().float().clone()
     ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int64)
-    ws_bytes = wgrad_gemm.get_ep_wgrad_workspace_layout(*args)[0]
+    ws_bytes = module.get_ep_wgrad_workspace_layout(*args)[0]
     workspace = torch.zeros(ws_bytes, dtype=torch.uint8, device=device)
     # Shared tile counter the launches claim from; the kernel does not reset it.
     counter = torch.zeros(1, dtype=torch.int32, device=device)
@@ -333,3 +358,278 @@ def test_mxfp8_wgrad_rejects_dispatch_flags():
             scaling_mode=wgrad_gemm.MXFP8_1D_SCALING,
             signal_unit_tokens=TILE,
         )
+
+
+@requires_kernels
+def test_dynamic_rows_reuses_compilers_and_matches_reference():
+    """Explicitly selected, fresh-process test of variable M and unused tails.
+
+    Run this test alone: opting in after another EP test compiled a static config
+    is intentionally rejected. It tests kernels, not distributed routing.
+    """
+    from transformer_engine.common.CuTeDSL.ep_gemm._dynamic_rows import configure_dynamic_rows
+
+    configure_dynamic_rows(
+        max_dispatch_tokens_per_rank=4096, ep_size=1, topk=4, num_local_experts=4, row_bucket=256
+    )
+    shapes = (
+        [512, 256, 0, 768],
+        [256, 0, 512, 256],
+        [7680, 0, 256, 256],
+        [8192, 4096, 0, 4864],
+        [0, 0, 0, 0],
+    )
+    compile_counts = None
+    observed_counts = []
+    main_grad = torch.full((4, 256, 512), 0.5, device="cuda", dtype=torch.bfloat16)
+    main_grad_ptr = main_grad.data_ptr()
+    for rows_per_expert in shapes:
+        used = sum(rows_per_expert)
+        a, b, alpha, prob, c, d, _ = _run_gemm(rows_per_expert, TILE, True, 4, False)
+        ref_c = torch.zeros_like(c, dtype=torch.float32)
+        start = 0
+        for e, count in enumerate(rows_per_expert):
+            ref_c[start : start + count] = a[start : start + count] @ b[e].t() * alpha[e]
+            start += count
+        col = torch.arange(b.shape[1] // 2, device=a.device)
+        gate = 64 * (col // 32) + col % 32
+        ref_d = ref_c[:, gate + 32] * torch.nn.functional.silu(ref_c[:, gate])
+        for got, ref, tol in ((c, ref_c, 2.0**-8), (d, ref_d, 2.0**-3)):
+            if used:
+                err = (got[:used].float() - ref[:used]).abs() / ref[:used].abs().clamp_min(1e-6)
+                assert err.max() <= tol
+            assert torch.count_nonzero(got[used:]) == 0
+
+        for backward in (False, True):
+            a, b, alpha, prob, d, _ = _run_combine(rows_per_expert, TILE, True, backward)
+            ref = torch.zeros_like(d, dtype=torch.float32)
+            start = 0
+            for e, count in enumerate(rows_per_expert):
+                sl = slice(start, start + count)
+                weight = b[e] if backward else b[e].t()
+                ref[sl] = (a[sl] @ weight) * alpha[e] * prob[sl, None]
+                start += count
+            if used:
+                err = (d[:used].float() - ref[:used]).abs() / ref[:used].abs().clamp_min(1e-6)
+                assert err.max() <= 2.0**-8
+            assert torch.count_nonzero(d[used:]) == 0
+
+        for fp32_out, accumulate in ((False, False), (False, True), (True, True), (True, False)):
+            _check_dynamic_wgrad(rows_per_expert, fp32_out, accumulate)
+        _check_dynamic_wgrad(rows_per_expert, False, True, target=main_grad)
+        assert main_grad.data_ptr() == main_grad_ptr
+        _check_dynamic_dglu(rows_per_expert)
+
+        counts = (
+            dispatch_gemm._compile_forward_mxfp8.cache_info().misses,
+            dispatch_gemm._compile_backward_mxfp8.cache_info().misses,
+            combine_gemm._compile_mxfp8.cache_info().misses,
+            wgrad_gemm._compile.cache_info().misses,
+        )
+        if compile_counts is None:
+            compile_counts = counts
+            assert counts == (2, 2, 2, 4)
+        else:
+            assert counts == compile_counts, "A new M must not compile another kernel"
+        observed_counts.append(list(counts))
+    production_cache_counts = []
+    for rows_per_expert in (shapes[0], shapes[2]):
+        for m, n in ((1536, 2048), (2048, 768)):
+            for fp32_out in (False, True):
+                _check_dynamic_wgrad(rows_per_expert, fp32_out, True, m=m, n=n)
+        production_cache_counts.append(wgrad_gemm._compile.cache_info().misses)
+    assert production_cache_counts == [
+        8,
+        8,
+    ], "Qwen FC1/FC2 shapes must also reuse the dynamic-M kernel"
+    if output := os.environ.get("DYNAMIC_ROWS_UNIT_OUTPUT"):
+        import json
+        from pathlib import Path
+
+        (Path(output) / "kernel_checks.json").write_text(
+            json.dumps(
+                {
+                    "actual_rows": [sum(shape) + TILE for shape in shapes],
+                    "compiler_misses_after_each_case": observed_counts,
+                    "qwen_wgrad_shapes": [[1536, 2048], [2048, 768]],
+                    "qwen_wgrad_actual_rows": [1792, 8448],
+                    "qwen_wgrad_compiler_misses": production_cache_counts,
+                    "bf16_accumulation_reference": "BF16(base + BF16(FP32 dot)); exact dtype-reference and original-static-control equality",
+                    "compiler_order": ["dispatch_forward", "dispatch_backward", "combine", "wgrad"],
+                    "checks": [
+                        "FC1 base+tail FP32 reference",
+                        "DGLU base+tail static-byte and FP32 references",
+                        "FC2 forward/FC1 dgrad FP32 reference",
+                        "BF16/FP32 overwrite+accumulate",
+                        "same BF16 main_grad buffer across M",
+                        "empty experts and unused tails",
+                        "new actual-M FFI aliases reuse compiled kernels",
+                    ],
+                    "native_parameter_binding": "Not covered by this direct-kernel test; required before full training.",
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+
+
+def _original_ep_module(kind):
+    """Load the pinned, unmodified Python wrapper for a static-M numerical control."""
+    import importlib.util
+    from pathlib import Path
+    import sys
+
+    name = f"transformer_engine.common.CuTeDSL.ep_gemm._original_static_{kind}"
+    if name not in sys.modules:
+        path = (
+            Path(os.environ["DYNAMIC_ROWS_ORIGINAL_TE"])
+            / f"transformer_engine/common/CuTeDSL/ep_gemm/{kind}.py"
+        )
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+def _check_dynamic_dglu(rows_per_expert):
+    """dGLU row output/dprob vs FP32; all quantized column outputs vs original static M."""
+    original = _original_ep_module("dispatch_gemm")
+    device = torch.device("cuda")
+    rows, hidden, ffn, experts = sum(rows_per_expert) + TILE, 1024, 512, 4
+    gen = torch.Generator(device=device).manual_seed(11)
+
+    def powers(shape, shift, dtype):
+        exponent = torch.randint(0, 2, shape, device=device, generator=gen).float() - shift
+        return torch.pow(2.0, exponent).to(dtype)
+
+    a = powers((rows, hidden), 4, torch.float8_e4m3fn)
+    b = powers((experts, hidden, ffn), 6, torch.float8_e4m3fn)
+    c = powers((rows, 2 * ffn), 2, torch.bfloat16)
+    prob = powers((rows,), 1, torch.float32)
+    ends = torch.tensor(rows_per_expert, device=device).cumsum(0).to(torch.int64)
+    alpha = torch.ones(experts, device=device)
+    norm = torch.ones(1, device=device)
+    sfa, sfb = _unit_e8m0(rows * hidden // 32, device), _unit_e8m0(
+        experts * hidden * ffn // 32, device
+    )
+    stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+
+    def run(module, label):
+        args = (rows, hidden, ffn, experts, 8, True, 1, 256, False, True, True, False, False)
+        layout = module.get_ep_dispatch_gemm_workspace_layout(*args)
+        workspace = torch.zeros(layout[0], dtype=torch.uint8, device=device)
+        flags = workspace.view(torch.int32)[layout[2] // 4 :]
+        # Only actual rows have ready flags, as in the real C++ caller.
+        flags[: rows // TILE] = torch.arange(rows // TILE, dtype=torch.int32, device=device)
+        result = {
+            name: torch.zeros(shape, dtype=dtype, device=device)
+            for name, shape, dtype in (
+                ("d", (rows, 2 * ffn), torch.float8_e4m3fn),
+                ("d_col", (rows, 2 * ffn), torch.float8_e4m3fn),
+                ("h", (rows, ffn), torch.float8_e4m3fn),
+                ("sfd_row", (rows * 2 * ffn // 32,), torch.uint8),
+                ("sfd_col", (rows * 2 * ffn // 32,), torch.uint8),
+                ("sfh_col", (rows * ffn // 32,), torch.uint8),
+                ("dprob", (rows,), torch.float32),
+            )
+        }
+        for clusters in (8, 4):
+            name = f"dynamic_dglu_{label}_{rows}_{clusters}"
+            cfg_args = (rows, hidden, ffn, experts, clusters, *args[5:])
+            assert module.get_ep_dispatch_gemm_function(name, *cfg_args)
+            fn = tvm_ffi.get_global_func(name)
+            fn(
+                a,
+                b,
+                sfb,
+                sfa,
+                c,
+                result["d"],
+                result["d_col"],
+                result["sfd_row"].view(torch.float8_e8m0fnu),
+                result["sfd_col"].view(torch.float8_e8m0fnu),
+                result["h"],
+                result["sfh_col"].view(torch.float8_e8m0fnu),
+                result["dprob"],
+                ends,
+                alpha,
+                prob,
+                norm,
+                workspace,
+                stream,
+            )
+        torch.cuda.synchronize()
+        return result
+
+    expected, got = run(original, "static"), run(dispatch_gemm, "dynamic")
+    for name in ("d", "d_col", "h", "sfd_row", "sfd_col", "sfh_col"):
+        assert torch.equal(got[name].view(torch.uint8), expected[name].view(torch.uint8)), name
+    torch.testing.assert_close(got["dprob"], expected["dprob"], rtol=1e-5, atol=1e-5)
+
+    used = sum(rows_per_expert)
+    col = torch.arange(ffn, device=device)
+    gate_idx = 64 * (col // 32) + col % 32
+    gate, up = c[:, gate_idx].float(), c[:, gate_idx + 32].float()
+    sigmoid = torch.sigmoid(gate)
+    dh = torch.zeros(rows, ffn, device=device)
+    start = 0
+    for e, count in enumerate(rows_per_expert):
+        dh[start : start + count] = a[start : start + count].float() @ b[e].float()
+        start += count
+    ref_d = torch.zeros(rows, 2 * ffn, device=device)
+    ref_d[:, gate_idx] = dh * prob[:, None] * up * sigmoid * (1 + gate * (1 - sigmoid))
+    ref_d[:, gate_idx + 32] = dh * prob[:, None] * torch.nn.functional.silu(gate)
+    ref_prob = (dh * torch.nn.functional.silu(gate) * up).sum(dim=1)
+    if used:
+        scale_cols = 2 * ffn // 32
+        sf = got["sfd_row"].view(rows // 128, scale_cols // 4, 32, 4, 4).permute(0, 3, 2, 1, 4)
+        scales = torch.pow(2.0, sf.reshape(rows, scale_cols).float() - 127)
+        dequant = got["d"].float() * scales.repeat_interleave(32, dim=1)
+        assert (
+            (dequant[:used] - ref_d[:used]).abs() / ref_d[:used].abs().clamp_min(1e-6)
+        ).max() <= 2.0**-3
+        torch.testing.assert_close(got["dprob"][:used], ref_prob[:used], rtol=1e-4, atol=1e-4)
+    assert torch.count_nonzero(got["d"].view(torch.uint8)[used:]) == 0
+    assert torch.count_nonzero(got["dprob"][used:]) == 0
+
+
+def _check_dynamic_wgrad(rows_per_expert, fp32_out, accumulate, target=None, m=256, n=512):
+    """Check the native output dtype's arithmetic, plus a pinned static-M control."""
+    original = _original_ep_module("wgrad_gemm")
+    static_target = None if target is None else target.detach().clone()
+    args = (rows_per_expert, True, fp32_out, accumulate)
+    kwargs = dict(routed_tokens=4096, m=m, n=n)
+    static_grad, static_x, static_base, control = _run_wgrad(
+        *args,
+        **kwargs,
+        kernel_module=original,
+        name_suffix="_static_control",
+        weight_grad_target=static_target,
+    )
+    grad, x, base, got = _run_wgrad(*args, **kwargs, weight_grad_target=target)
+    assert torch.equal(grad, static_grad) and torch.equal(x, static_x)
+    assert torch.equal(base, static_base)
+    torch.testing.assert_close(got, control, rtol=0, atol=0)
+    contribution = torch.zeros_like(base)
+    start = 0
+    for e, count in enumerate(rows_per_expert):
+        sl = slice(start, start + count)
+        contribution[e] = grad[sl].t() @ x[sl]
+        start += count
+    exact = base + contribution
+    if fp32_out:
+        expected = exact
+    elif accumulate:
+        # The epilogue converts dW to BF16 before TMA reduce adds it to BF16 main_grad.
+        # This is two rounding operations, not a relaxed one-round error tolerance.
+        expected = (base + contribution.to(torch.bfloat16).float()).to(torch.bfloat16).float()
+    else:
+        expected = contribution.to(torch.bfloat16).float()
+    label = f"rows={sum(rows_per_expert) + TILE}, expert_rows={rows_per_expert}, m={m}, n={n}, fp32={fp32_out}, accumulate={accumulate}"
+    torch.testing.assert_close(got, expected, rtol=0, atol=0, msg=label)
+    error = ((got - exact).abs() / exact.abs().clamp_min(1e-6)).max().item()
+    print(
+        f"WGRAD_CONTROL {label} static_bitwise=True dtype_reference_bitwise=True max_relative_to_unrounded_fp32={error:.9g}",
+        flush=True,
+    )

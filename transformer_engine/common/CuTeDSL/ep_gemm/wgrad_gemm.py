@@ -25,6 +25,7 @@ import cutlass
 from cutlass import cute
 
 from ..utils import DELAYED_TENSOR_SCALING, MXFP8_1D_SCALING
+from ._dynamic_rows import canonical_config, fake_rows
 from ._loader import (
     compile_launch,
     device_compute_capability,
@@ -205,12 +206,20 @@ def workspace_layout(cfg: WgradConfig):
     return kernel.get_workspace_bytes(), kernel.get_desc_workspace_bytes()
 
 
+@functools.lru_cache(maxsize=None)
 def _compile(cfg: WgradConfig):
     """Compile the launch wrapper of ``cfg`` with TVM-FFI."""
     kernel = build_kernel(cfg)
-    rows, m, n, experts, num_clusters = cfg.rows, cfg.m, cfg.n, cfg.num_experts, cfg.num_clusters
+    rows, m, n, experts, num_clusters = (
+        fake_rows(cfg),
+        cfg.m,
+        cfg.n,
+        cfg.num_experts,
+        cfg.num_clusters,
+    )
 
     def views(grad, x, weight_grad):
+        rows = grad.shape[0]
         # grad^T as (m, rows), x as (rows, n), weight_grad as (experts, m, n).
         return (
             cute.make_tensor(grad.iterator, cute.make_layout((m, rows), stride=(1, m))),
@@ -230,13 +239,13 @@ def _compile(cfg: WgradConfig):
         fake_tensor(cutlass.Int32, (1,), (0,), 16),
     )
     if cfg.mxfp8:
-        k_scales = rows // SF_VEC_SIZE
 
         @cute.jit
         def launch_mxfp8(
             grad, x, grad_scales, x_scales, weight_grad, expert_row_ends, workspace, counter, stream
         ):
             a, b, out = views(grad, x, weight_grad)
+            k_scales = grad.shape[0] // SF_VEC_SIZE
             # Columnwise scales as (columns, rows / 32) over the per-expert swizzled atoms.
             sfa = cute.make_tensor(
                 grad_scales.iterator, cute.make_layout((m, k_scales), stride=(k_scales, 1))
@@ -294,10 +303,10 @@ def _config(
 ):  # fmt: skip
     """Build a WgradConfig from the entry-point arguments. A launch with signal_unit_tokens takes
     the dispatch flags and waits on them per tile."""
-    return WgradConfig(
+    return canonical_config(WgradConfig(
         rows, m, n, num_experts, num_clusters, bool(fp32_out), bool(accumulate), int(scaling_mode),
         bool(wait_primary_at_start), token_alignment, routed_tokens, int(signal_unit_tokens),
-    )  # fmt: skip
+    ))  # fmt: skip
 
 
 def get_ep_wgrad_workspace_layout(

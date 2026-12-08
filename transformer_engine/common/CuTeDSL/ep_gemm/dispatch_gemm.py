@@ -40,6 +40,7 @@ from cutlass import cute
 from cutlass.cute.nvgpu import OperandMajorMode
 
 from ..utils import DELAYED_TENSOR_SCALING, MXFP8_1D_SCALING
+from ._dynamic_rows import canonical_config, fake_rows, flat_row_extent
 from ._loader import (
     device_compute_capability,
     dprob_n_slots,
@@ -226,8 +227,9 @@ def workspace_layout(cfg: DispatchGemmConfig):
 def _prologue(cfg: DispatchGemmConfig):
     """Kernel, (rows, k, n, experts, num_clusters) and workspace tail fakes shared by a compiler."""
     kernel = build_kernel(cfg)
-    dims = (cfg.rows, cfg.k, cfg.n, cfg.num_experts, cfg.num_clusters)
-    tail = tail_fakes(cfg.rows, cfg.num_experts, workspace_layout(cfg)[0])
+    rows = fake_rows(cfg)
+    dims = (rows, cfg.k, cfg.n, cfg.num_experts, cfg.num_clusters)
+    tail = tail_fakes(rows, cfg.num_experts, workspace_layout(cfg)[0])
     return kernel, dims, tail
 
 
@@ -243,6 +245,7 @@ def _compile_forward(cfg: DispatchGemmConfig):
 
     @cute.jit
     def launch(a, b, c, d, expert_row_ends, alpha, prob, workspace, stream):
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=False)
         kernel(
             rows_view(a, rows, k), weight, cutlass.Int32(0), cutlass.Int32(0), cutlass.Int64(0),
@@ -269,6 +272,7 @@ def _compile_backward(cfg: DispatchGemmConfig):
 
     @cute.jit
     def launch(a, b, c, d, dprob, expert_row_ends, alpha, prob, workspace, stream):
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=True)
         dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
         kernel(
@@ -284,11 +288,12 @@ def _compile_backward(cfg: DispatchGemmConfig):
         fake_tensor(cutlass.BFloat16, (experts, k, n), (2, 1, 0), 16),
         fake_tensor(cutlass.BFloat16, (rows, 2 * n), (1, 0), 16),
         fake_tensor(cutlass.BFloat16, (rows, 2 * n), (1, 0), 16),
-        fake_tensor(cutlass.Float32, (rows * n_slots,), (0,), 16),
+        fake_tensor(cutlass.Float32, (flat_row_extent(rows, n_slots),), (0,), 16),
         *tail,
     )
 
 
+@functools.lru_cache(maxsize=None)
 def _compile_forward_mxfp8(cfg: DispatchGemmConfig):
     """MXFP8 FC1: SwiGLU GEMM writing the BF16 ``c`` and the E4M3 ``d`` with its scales."""
     kernel, (rows, k, n, experts, num_clusters), tail = _prologue(cfg)
@@ -296,6 +301,7 @@ def _compile_forward_mxfp8(cfg: DispatchGemmConfig):
 
     @cute.jit
     def launch(a, b, sfb, sfa, c, d, sfd, expert_row_ends, alpha, norm_const, workspace, stream):
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=False)
         kernel(
             rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
@@ -326,6 +332,7 @@ def _optional_rows_view(t, rows, cols):
     return None if t is None else rows_view(t, rows, cols)
 
 
+@functools.lru_cache(maxsize=None)
 def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
     """MXFP8 FC2 data gradient with the columnwise forward weight [experts, k, n] read N-major,
     SwiGLU backward in the epilogue, and the forward activation recomputed columnwise."""
@@ -337,6 +344,7 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
         a, b, sfb, sfa, c, d, d_col, sfd_row, sfd_col, h, sfh_col, dprob, expert_row_ends, alpha,
         prob, norm_const, workspace, stream,
     ):  # fmt: skip
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=True)
         dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
         kernel(
@@ -354,6 +362,7 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
         prob, norm_const, workspace, stream,
     ):  # fmt: skip
         # The SM 10.7 kernel takes the SwiGLU linear offset ahead of dbias.
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=True)
         dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
         kernel(
@@ -379,7 +388,7 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
         scale_fake(rows, 2 * n) if cfg.d_col else None,
         fp8_fake((rows, n), (1, 0)) if cfg.h else None,
         scale_fake(rows, n) if cfg.h else None,
-        fake_tensor(cutlass.Float32, (rows * n_slots,), (0,), 16),
+        fake_tensor(cutlass.Float32, (flat_row_extent(rows, n_slots),), (0,), 16),
         row_ends,
         alpha,
         prob,
@@ -399,10 +408,10 @@ _COMPILERS = {
 def _config(rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment,
             device_layout, d_col, h, deterministic, glu_gate_then_up):  # fmt: skip
     """Build a DispatchGemmConfig from the entry-point arguments."""
-    return DispatchGemmConfig(
+    return canonical_config(DispatchGemmConfig(
         rows, k, n, num_experts, num_clusters, bool(backward), int(scaling_mode), token_alignment,
         bool(device_layout), bool(d_col), bool(h), bool(deterministic), bool(glu_gate_then_up),
-    )  # fmt: skip
+    ))  # fmt: skip
 
 
 def get_ep_dispatch_gemm_workspace_layout(

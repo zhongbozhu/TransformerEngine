@@ -30,6 +30,7 @@ from cutlass import cute
 from cutlass.cute.nvgpu import OperandMajorMode
 
 from ..utils import DELAYED_TENSOR_SCALING, MXFP8_1D_SCALING
+from ._dynamic_rows import canonical_config, fake_rows
 from ._loader import (
     device_compute_capability,
     CLUSTER_MN,
@@ -139,11 +140,12 @@ def workspace_layout(cfg: CombineGemmConfig):
 def _compile(cfg: CombineGemmConfig):
     """Compile the launch wrapper of ``cfg`` with TVM-FFI."""
     kernel = build_kernel(cfg)
-    rows, k, n, experts = cfg.rows, cfg.k, cfg.n, cfg.num_experts
+    rows, k, n, experts = fake_rows(cfg), cfg.k, cfg.n, cfg.num_experts
     num_clusters, backward = cfg.grid_clusters or cfg.num_clusters, cfg.backward
 
     @cute.jit
     def launch(a, b, d, expert_row_ends, alpha, prob, workspace, stream):
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=backward)
         d3 = rows_view(d, rows, n)
         kernel(
@@ -163,14 +165,16 @@ def _compile(cfg: CombineGemmConfig):
     )
 
 
+@functools.lru_cache(maxsize=None)
 def _compile_mxfp8(cfg: CombineGemmConfig):
     """Compile the MXFP8 launch wrapper of ``cfg`` with TVM-FFI."""
     kernel = build_kernel(cfg)
-    rows, k, n, experts = cfg.rows, cfg.k, cfg.n, cfg.num_experts
+    rows, k, n, experts = fake_rows(cfg), cfg.k, cfg.n, cfg.num_experts
     num_clusters, backward = cfg.grid_clusters or cfg.num_clusters, cfg.backward
 
     @cute.jit
     def launch(a, b, sfb, sfa, d, expert_row_ends, alpha, prob, workspace, stream):
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=backward)
         # The kernel builds a TMA atom for d_col but does not write it (no sfd), so alias it to d.
         d3 = rows_view(d, rows, n)
@@ -184,6 +188,7 @@ def _compile_mxfp8(cfg: CombineGemmConfig):
     @cute.jit
     def launch_rubin(a, b, sfb, sfa, d, expert_row_ends, alpha, prob, workspace, stream):
         # The SM 10.7 kernel takes c (not stored) ahead of d, and the bias ahead of prob.
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=backward)
         d3 = rows_view(d, rows, n)
         kernel(
@@ -208,10 +213,10 @@ def _config(
     token_alignment, grid_clusters,
 ):  # fmt: skip
     """Build a CombineGemmConfig from the entry-point arguments."""
-    return CombineGemmConfig(
+    return canonical_config(CombineGemmConfig(
         rows, k, n, num_experts, num_clusters, n_chunk, bool(dependents_at_entry), bool(backward),
         int(scaling_mode), token_alignment, grid_clusters,
-    )  # fmt: skip
+    ))  # fmt: skip
 
 
 def get_ep_combine_gemm_workspace_layout(
