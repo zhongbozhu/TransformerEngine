@@ -1783,10 +1783,10 @@ class TestMoeEpSequential(_EpTestCase):
         return dispatch, fc1, act, fc2, combine
 
     @staticmethod
-    def _scale_weights(ops):
+    def _scale_weights(ops, seed=6):
         """Give the GroupedLinear weights a power-of-two factor per row and column, so every MXFP8
         scale block has its own exponent."""
-        gen = torch.Generator(device=ops[1].weight.device).manual_seed(6)
+        gen = torch.Generator(device=ops[1].weight.device).manual_seed(seed)
         with torch.no_grad():
             for fc in (ops[1], ops[3]):
                 for w in fc.parameters():
@@ -2221,31 +2221,59 @@ class TestMoeEpSequential(_EpTestCase):
     @_overlap_test
     def test_moe_overlap_cuda_graph(self):
         """The fused forward and backward, captured in a CUDA graph after warmup and replayed with
-        new routing, tokens, topk_weights and output gradient, match the unfused ops; in BF16 and
-        under MXFP8 transport."""
+        new routing, tokens, topk_weights, output gradient and weights, match the unfused ops; in
+        BF16, and under MXFP8 transport with BF16 and with MXFP8 weight parameters."""
         self._require_moe_overlap()
         device = self.cfg.device
-        for recipe in _overlap_recipes():
-            with self.subTest(recipe=recipe):
+        cases = [(recipe, False) for recipe in _overlap_recipes()]
+        if len(cases) > 1:
+            cases.append((MXFP8BlockScaling(), True))
+        for recipe, quantized_weights in cases:
+            with self.subTest(recipe=recipe, quantized_weights=quantized_weights):
                 config = self._overlap_config(recipe)
-                ops = self._moe_ops(config, self._make_buffer_from_config(config))
-                ref_ops = self._moe_ops(config, self._make_buffer_from_config(config))
+                if (
+                    quantized_weights
+                    and torch.cuda.get_device_capability() == (10, 7)
+                    and config.recv_capacity_per_rank == 256
+                ):
+                    self.skipTest(
+                        "SM 10.7 MXFP8 main_grad weight gradients need more than 256 rows"
+                    )
+                # MXFP8 weight parameters take their gradients in main_grad.
+                with te.quantized_model_init(enabled=quantized_weights, recipe=recipe):
+                    ops, ref_ops = (
+                        self._moe_ops(
+                            config,
+                            self._make_buffer_from_config(config),
+                            accumulate_into_main_grad=quantized_weights,
+                        )
+                        for _ in range(2)
+                    )
                 if recipe is not None:
                     self._scale_weights(ops)
-                    with torch.no_grad():
-                        for idx in (1, 3):
-                            for p, p_ref in zip(ops[idx].parameters(), ref_ops[idx].parameters()):
-                                p_ref.copy_(p)
+                    self._scale_weights(ref_ops)
                 tokens, topk_idx, w, grad = (t.clone() for t in self._moe_calls(1)[0])
                 x = tokens.requires_grad_(True)
                 topk_w = w.requires_grad_(True)
                 model = te_ops.Sequential(*ops)
+                ref_model = te_ops.Sequential(*ref_ops)
                 params = list(model.parameters())
+                if quantized_weights:
+                    for p in (*params, *ref_model.parameters()):
+                        p.main_grad = torch.zeros(p.size(), dtype=torch.float32, device=device)
                 out = {}
+
+                def grads(parameters):
+                    return [
+                        (p.main_grad if quantized_weights else p.grad).clone() for p in parameters
+                    ]
 
                 def step():
                     for t in (x, topk_w, *params):
                         t.grad = None
+                    if quantized_weights:
+                        for p in params:
+                            p.main_grad.zero_()
                     with te.autocast(enabled=recipe is not None, recipe=recipe):
                         out["y"] = model(x, topk_idx, topk_w, topk_idx)
                         out["y"].backward(grad)
@@ -2260,18 +2288,24 @@ class TestMoeEpSequential(_EpTestCase):
                 with torch.no_grad():
                     for static, value in zip((x, topk_idx, topk_w, grad), call):
                         static.copy_(value)
+                    # Update the weights in place, as an optimizer step does.
+                    for weights in (ops, ref_ops):
+                        if recipe is None:
+                            for p in (*weights[1].parameters(), *weights[3].parameters()):
+                                p.mul_(-0.5)
+                        else:
+                            self._scale_weights(weights, seed=7)
                 graph.replay()
                 got = (
                     (out["y"].detach().clone(), x.grad.clone(), topk_w.grad.clone()),
-                    [p.grad.clone() for p in params],
+                    grads(params),
                 )
-                ref_model = te_ops.Sequential(*ref_ops)
                 for p in ref_model.parameters():
                     p.grad = None
                 with self._moe_fusion(False), te.autocast(
                     enabled=recipe is not None, recipe=recipe
                 ):
-                    ref = (self._moe_call(ref_model, *call), self._param_grads(ref_model))
+                    ref = (self._moe_call(ref_model, *call), grads(ref_model.parameters()))
                 torch.cuda.synchronize()
                 # The unfused MXFP8 ops requantize to E4M3, so they are compared in norm at its
                 # tolerance.
@@ -2279,6 +2313,138 @@ class TestMoeEpSequential(_EpTestCase):
                     self._assert_moe_close(got, ref)
                 else:
                     self._assert_moe_close(got, ref, in_norm=True, rtol=1 / 16)
+
+    @_eager_test_include
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_host_objects(self):
+        """Under MXFP8, with BF16 and with MXFP8 weight parameters, every forward prepares the
+        GEMM operands of both weights anew, a later call copies no quantizer, the EP calls
+        quantize their inputs, and the inputs quantized into the symm-mem window share one
+        storage."""
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+        self._require_moe_overlap()
+        if len(_overlap_recipes()) < 2:
+            self.skipTest("MXFP8 FusedMoE does not support these shapes")
+        recipe = MXFP8BlockScaling()
+        config = self._overlap_config(recipe)
+        if torch.cuda.get_device_capability() == (10, 7) and config.recv_capacity_per_rank == 256:
+            self.skipTest("SM 10.7 MXFP8 main_grad weight gradients need more than 256 rows")
+        tokens, topk_idx, w, grad = self._moe_calls(1)[0]
+        for quantized_weights in (False, True):
+            with self.subTest(quantized_weights=quantized_weights):
+                # MXFP8 weight parameters take their gradients in main_grad.
+                with te.quantized_model_init(enabled=quantized_weights, recipe=recipe):
+                    model = te_ops.Sequential(
+                        *self._moe_ops(
+                            config,
+                            self._make_buffer_from_config(config),
+                            accumulate_into_main_grad=True,
+                        )
+                    )
+                for p in model.parameters():
+                    p.main_grad = torch.zeros(p.size(), dtype=torch.float32, device=self.cfg.device)
+                weight_operands = mock.Mock(wraps=tex.ep_mxfp8_weight_operands)
+                dispatch = mock.Mock(wraps=tex.ep_dispatch_gemm_fwd)
+                combine_bwd = mock.Mock(wraps=tex.ep_combine_gemm_bwd)
+                quantize = mock.Mock(wraps=tex.quantize)
+                with mock.patch.multiple(
+                    tex,
+                    ep_mxfp8_weight_operands=weight_operands,
+                    ep_dispatch_gemm_fwd=dispatch,
+                    ep_combine_gemm_bwd=combine_bwd,
+                    quantize=quantize,
+                ):
+                    for _ in range(2):
+                        copies = mock.patch.object(
+                            MXFP8Quantizer, "copy", autospec=True, side_effect=MXFP8Quantizer.copy
+                        )
+                        with copies as copy, te.autocast(recipe=recipe):
+                            self._moe_call(model, tokens, topk_idx, w, grad)
+                torch.cuda.synchronize()
+                self._assert_fusion(model, True)
+                self.assertEqual(weight_operands.call_count, 4, "weight operands per forward")
+                self.assertEqual(copy.call_count, 0, "quantizer copies in a later call")
+                self.assertEqual(quantize.call_count, 0, "transport quantize outside the EP calls")
+                symm = [
+                    c.kwargs["transport_out"]
+                    for c in dispatch.call_args_list + combine_bwd.call_args_list
+                    if c.kwargs["symm_input"]
+                ]
+                self.assertTrue(all(t is symm[0] for t in symm), "window storages")
+                if tex.ep_zero_copy_supported():
+                    self.assertEqual(len(symm), 4, "inputs quantized into the window")
+
+    @_eager_test_include
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_host_window(self):
+        """Under MXFP8, fused calls with T, T/2 and T tokens per rank match the unfused ops and
+        quantize their inputs into window storage of their own shape. Without the window the output
+        and input gradients are the same, and the ops then run unfused as fresh ones do."""
+        from transformer_engine.pytorch.ops.fused import moe_overlap
+
+        self._require_moe_overlap()
+        if len(_overlap_recipes()) < 2:
+            self.skipTest("MXFP8 FusedMoE does not support these shapes")
+        recipe = MXFP8BlockScaling()
+        config = self._overlap_config(recipe)
+        ops, ref_ops = (
+            self._moe_ops(config, self._make_buffer_from_config(config)) for _ in range(2)
+        )
+        self._scale_weights(ops)
+        self._scale_weights(ref_ops)
+        tokens, topk_idx, w, grad = self._moe_calls(1)[0]
+
+        def run(op_list, rows, fused=True):
+            model = te_ops.Sequential(*op_list)
+            with self._moe_fusion(fused), te.autocast(recipe=recipe):
+                out = self._moe_call(model, tokens[:rows], topk_idx[:rows], w[:rows], grad[:rows])
+            torch.cuda.synchronize()
+            self._assert_fusion(model, fused)
+            grads = self._param_grads(model)
+            for p in model.parameters():
+                p.grad = None
+            return out, grads
+
+        dispatch = mock.Mock(wraps=tex.ep_dispatch_gemm_fwd)
+        combine_bwd = mock.Mock(wraps=tex.ep_combine_gemm_bwd)
+        storages = []
+        for rows in (TOKENS_PER_RANK, TOKENS_PER_RANK // 2, TOKENS_PER_RANK):
+            with mock.patch.multiple(
+                tex, ep_dispatch_gemm_fwd=dispatch, ep_combine_gemm_bwd=combine_bwd
+            ):
+                got = run(ops, rows)
+            self._assert_moe_close(got, run(ref_ops, rows, fused=False), in_norm=True, rtol=1 / 16)
+            storage, grad_storage = (
+                m.call_args.kwargs["transport_out"] for m in (dispatch, combine_bwd)
+            )
+            if tex.ep_zero_copy_supported():
+                self.assertIs(grad_storage, storage, "window storage of the backward")
+                self.assertEqual(storage._rowwise_data.shape[0], rows, "window storage rows")
+                storages.append(storage)
+        if storages:
+            self.assertIsNot(storages[1], storages[0], "window storage after fewer tokens")
+            self.assertIsNot(storages[2], storages[1], "window storage after more tokens")
+
+        enabled = torch.are_deterministic_algorithms_enabled()
+        warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        try:
+            window = run(ops, TOKENS_PER_RANK)
+            with mock.patch.object(moe_overlap, "_sym_dispatch_buffers", return_value=None):
+                no_window = run(ops, TOKENS_PER_RANK)
+        finally:
+            torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+        for got, want in zip(no_window[0], window[0]):
+            self.assertTrue(torch.equal(got, want), "an output or input grad without the window")
+        self._assert_moe_close(
+            run(ops, TOKENS_PER_RANK, fused=False),
+            run(ref_ops, TOKENS_PER_RANK, fused=False),
+            in_norm=True,
+            rtol=1e-3,
+        )
 
     # Autograd
 

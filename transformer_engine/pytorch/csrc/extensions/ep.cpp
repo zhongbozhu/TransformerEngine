@@ -46,6 +46,7 @@
 #include "../common.h"
 #include "../extensions.h"
 #include "../pybind.h"
+#include "../util.h"
 #include "transformer_engine/gemm.h"
 
 namespace transformer_engine::pytorch {
@@ -954,15 +955,86 @@ at::Tensor overlap_workspace(int64_t hidden_dim, int64_t ffn_dim, int64_t num_lo
   return at::empty({static_cast<int64_t>(bytes)}, like.options().dtype(at::kByte));
 }
 
-// Empty [rows, cols] BF16 torch tensor, or the MXFP8 tensor the quantizer makes.
+// Empty [rows, cols] BF16 torch tensor, or the MXFP8 tensor the quantizer makes. The MXFP8 tensor
+// holds no quantizer, as the calls below do not read one.
 py::object empty_operand(const py::object& quantizer, int64_t rows, int64_t cols,
                          const at::Device& device) {
   if (quantizer.is_none()) {
     return py::cast(
         at::empty({rows, cols}, at::TensorOptions().dtype(at::kBFloat16).device(device)));
   }
-  return quantizer.attr("make_empty")(py::make_tuple(rows, cols), py::arg("dtype") = at::kBFloat16,
-                                      py::arg("device") = device);
+  std::unique_ptr<Quantizer> quantizer_cpp = convert_quantizer(quantizer);
+  quantizer_cpp->quantizer = py::handle(Py_None);
+  const std::vector<size_t> shape = {static_cast<size_t>(rows), static_cast<size_t>(cols)};
+  return quantizer_cpp->create_tensor(shape, DType::kBFloat16, device).second;
+}
+
+// Input of a call below: the input itself, or, with a transport quantizer, the [rows, cols] input
+// quantized by it into transport_out, or into a new MXFP8 tensor when that is None.
+py::object transport_input(const py::object& input, const py::object& transport_quantizer,
+                           const py::object& transport_out) {
+  if (transport_quantizer.is_none()) {
+    NVTE_CHECK(transport_out.is_none(), "transport_out needs a transport_quantizer");
+    return input;
+  }
+  NVTE_CHECK(!is_mxfp8_object(input), "an MXFP8 input takes no transport_quantizer");
+  const at::Tensor tensor = input.cast<at::Tensor>();
+  NVTE_CHECK(tensor.dim() == 2, "a quantized input must be [rows, cols]");
+  if (!transport_out.is_none()) {
+    NVTE_CHECK(is_mxfp8_object(transport_out), "transport_out must be an MXFP8 tensor");
+    const at::Tensor data = mxfp8_part(transport_out, "_rowwise_data");
+    NVTE_CHECK(data.defined() && data.sizes() == tensor.sizes() && data.device() == tensor.device(),
+               "transport_out must have rowwise data of the input's shape on the input's device");
+  }
+  const py::object out =
+      transport_out.is_none()
+          ? empty_operand(transport_quantizer, tensor.size(0), tensor.size(1), tensor.device())
+          : transport_out;
+  return quantize(tensor, transport_quantizer, out, std::nullopt);
+}
+
+// MXFP8 operands of a weight [num_experts * out_features, in_features] for the calls below, made
+// at each call: the rowwise MXFP8 tensor and, with columnwise, the columnwise one, each with flat
+// data and GEMM-swizzled scales. A BF16 weight is quantized by the quantizer, which makes
+// GEMM-swizzled scales. Without a quantizer the weight is an MXFP8 grouped tensor, whose data the
+// operands share and whose compact scales are swizzled into new buffers.
+py::tuple ep_mxfp8_weight_operands(const py::object& weight, const py::object& quantizer,
+                                   int64_t num_experts, bool columnwise) {
+  init_extension();
+  py::object grouped = weight;
+  std::optional<SwizzledGroupedScales> swizzled;
+  if (quantizer.is_none()) {
+    GroupedTensorWrapper weight_te = detail::GroupedTensorFromPyTorchGroupedTensor(weight);
+    NVTE_CHECK(weight_te.scaling_mode() == NVTE_MXFP8_1D_SCALING,
+               "weight must be an MXFP8 grouped tensor when no quantizer is given");
+    swizzled = maybe_swizzle_grouped_tensor(weight_te, true, columnwise);
+  } else {
+    NVTE_CHECK(detail::IsMXFP8Quantizers(quantizer.ptr()) &&
+                   quantizer.attr("optimize_for_gemm").cast<bool>(),
+               "quantizer must be an MXFP8 quantizer that optimizes for GEMM");
+    grouped = group_quantize(weight.cast<at::Tensor>(), quantizer, num_experts, std::nullopt,
+                             std::nullopt, std::nullopt, std::nullopt, py::none());
+  }
+  const py::object fp8_dtype = grouped.attr("quantizer").attr("dtype");
+  const py::handle storage_class(reinterpret_cast<PyObject*>(MXFP8TensorStoragePythonClass));
+  auto make_operand = [&](bool rowwise) -> py::object {
+    const py::object data = grouped.attr(rowwise ? "rowwise_data" : "columnwise_data");
+    NVTE_CHECK(!data.is_none(), "weight has no ", rowwise ? "rowwise" : "columnwise", " data");
+    const std::optional<at::Tensor> new_scales =
+        swizzled.has_value() ? (rowwise ? swizzled->first : swizzled->second) : std::nullopt;
+    const py::object scales =
+        new_scales.has_value()
+            ? py::cast(*new_scales)
+            : py::object(grouped.attr(rowwise ? "scale_inv" : "columnwise_scale_inv"));
+    const py::object bytes = py::cast(data.cast<at::Tensor>().view(at::kByte));
+    const py::object none = py::none();
+    return rowwise ? storage_class(bytes, scales, none, none, fp8_dtype, none, true,
+                                   py::arg("fake_dtype") = at::kBFloat16)
+                   : storage_class(none, none, bytes, scales, fp8_dtype, none, true,
+                                   py::arg("fake_dtype") = at::kBFloat16);
+  };
+  return py::make_tuple(make_operand(true),
+                        columnwise ? make_operand(false) : py::object(py::none()));
 }
 
 // MXFP8 operands are MXFP8 tensors (their data, scales and scale layout travel with them), BF16
@@ -972,14 +1044,15 @@ py::object empty_operand(const py::object& quantizer, int64_t rows, int64_t cols
 // omitted (eager), of the recv total rounded up to a multiple of row_bucket. Eager runs the prepare
 // here and syncs the stream to read the total, which total_recv_tokens, pinned host memory, takes.
 // The recv tokens and the activation output are MXFP8 tensors of the given quantizers, or BF16
-// when those are None.
+// when those are None. With transport_quantizer, BF16 tokens are quantized here (transport_input).
 py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::object tokens,
                                at::Tensor topk_weights, py::object weight,
                                at::Tensor tokens_per_expert, at::Tensor expert_token_offsets,
                                int64_t top_k, int64_t dispatch_output_per_expert_alignment,
                                at::Tensor total_recv_tokens, std::optional<int64_t> recv_rows,
                                int64_t row_bucket, py::object recv_quantizer,
-                               py::object act_quantizer, bool symm_input, bool glu_gate_then_up) {
+                               py::object act_quantizer, bool symm_input, bool glu_gate_then_up,
+                               py::object transport_quantizer, py::object transport_out) {
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"topk_idx", operand(topk_idx)},
                        {"topk_weights", operand(topk_weights)},
@@ -987,6 +1060,7 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
                        {"expert_token_offsets", operand(expert_token_offsets)}});
   check_cuda_object("tokens", tokens);
   check_cuda_object("weight", weight);
+  tokens = transport_input(tokens, transport_quantizer, transport_out);
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   const bool mxfp8 = is_mxfp8_object(tokens);
   NVTE_CHECK(is_mxfp8_object(weight) == mxfp8 && recv_quantizer.is_none() != mxfp8 &&
@@ -1121,7 +1195,8 @@ void ep_combine_gemm_fwd(at::Tensor handle_mem, py::object gemm_in, at::Tensor e
 // with compact scales, grad_expert_out rowwise with compact scales and columnwise when the weight
 // gradient is computed, and grad_gemm_out rowwise with swizzled scales. The columnwise
 // grad_gemm_out and act_out, the weight gradient operands, are written when given. deterministic
-// reduces the routing-weight gradient in a fixed order.
+// reduces the routing-weight gradient in a fixed order. With transport_quantizer, a BF16 grad_result
+// is quantized here (transport_input).
 void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tensor gemm_out,
                          at::Tensor recv_topk_weights, at::Tensor expert_token_offsets,
                          py::object weight, py::object grad_expert_out, py::object grad_gemm_out,
@@ -1130,7 +1205,8 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
                          at::ScalarType topk_idx_dtype, std::optional<py::object> act_out,
                          std::optional<py::object> wgrad_input,
                          std::optional<at::Tensor> weight_grad, bool accumulate_weight_grad,
-                         bool symm_input, bool deterministic, bool glu_gate_then_up) {
+                         bool symm_input, bool deterministic, bool glu_gate_then_up,
+                         py::object transport_quantizer, py::object transport_out) {
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"gemm_out", operand(gemm_out)},
                        {"recv_topk_weights", operand(recv_topk_weights)},
@@ -1143,6 +1219,7 @@ void ep_combine_gemm_bwd(at::Tensor handle_mem, py::object grad_result, at::Tens
   check_cuda_object("grad_gemm_out", grad_gemm_out);
   check_cuda_object("act_out", act_out);
   check_cuda_object("wgrad_input", wgrad_input);
+  grad_result = transport_input(grad_result, transport_quantizer, transport_out);
   auto stream = at::cuda::getCurrentCUDAStream().stream();
   const bool mxfp8 = is_mxfp8_object(grad_result);
   NVTE_CHECK(is_mxfp8_object(weight) == mxfp8 && is_mxfp8_object(grad_expert_out) == mxfp8 &&
@@ -1278,6 +1355,12 @@ void register_ep_bindings(pybind11::module_& m) {
   m.def("ep_combine", &ep_combine, "EP combine", py::arg("handle_mem"), py::arg("expert_out"),
         py::arg("result"), py::arg("top_k"), py::arg("dispatch_output_per_expert_alignment"),
         py::arg("topk_idx_dtype"), py::call_guard<py::gil_scoped_release>());
+  m.def("ep_empty_operand", &empty_operand,
+        "Empty [rows, cols] operand of the EP GEMM calls: BF16 without a quantizer, else MXFP8",
+        py::arg("quantizer"), py::arg("rows"), py::arg("cols"), py::arg("device"));
+  m.def("ep_mxfp8_weight_operands", &ep_mxfp8_weight_operands,
+        "MXFP8 operands of a weight for the EP GEMM calls: (rowwise, columnwise or None)",
+        py::arg("weight"), py::arg("quantizer"), py::arg("num_experts"), py::arg("columnwise"));
   m.def("ep_dispatch_gemm_fwd", &ep_dispatch_gemm_fwd,
         "EP dispatch overlapped with the first GEMM; writes the expert layout expert_token_offsets "
         "and returns (recv_tokens, recv_topk_weights, gemm_out, act_out)",
@@ -1287,7 +1370,8 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("total_recv_tokens"), py::arg("recv_rows") = std::nullopt,
         py::arg("row_bucket") = 1, py::arg("recv_quantizer") = py::none(),
         py::arg("act_quantizer") = py::none(), py::arg("symm_input") = false,
-        py::arg("glu_gate_then_up") = false);
+        py::arg("glu_gate_then_up") = false, py::arg("transport_quantizer") = py::none(),
+        py::arg("transport_out") = py::none());
   m.def("ep_combine_gemm_fwd", &ep_combine_gemm_fwd, "EP second GEMM overlapped with the combine",
         py::arg("handle_mem"), py::arg("gemm_in"), py::arg("expert_token_offsets"),
         py::arg("weight"), py::arg("expert_out"), py::arg("result"), py::arg("top_k"),
@@ -1302,7 +1386,8 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("topk_idx_dtype"), py::arg("act_out") = std::nullopt,
         py::arg("wgrad_input") = std::nullopt, py::arg("weight_grad") = std::nullopt,
         py::arg("accumulate_weight_grad") = false, py::arg("symm_input") = false,
-        py::arg("deterministic") = true, py::arg("glu_gate_then_up") = false);
+        py::arg("deterministic") = true, py::arg("glu_gate_then_up") = false,
+        py::arg("transport_quantizer") = py::none(), py::arg("transport_out") = py::none());
   m.def("ep_dispatch_gemm_bwd", &ep_dispatch_gemm_bwd,
         "Backward of the first GEMM and the dispatch", py::arg("handle_mem"),
         py::arg("grad_gemm_out"), py::arg("grad_recv_topk_weights"),

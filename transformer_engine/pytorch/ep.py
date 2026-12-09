@@ -109,6 +109,8 @@ _EAGER = False
 _BOOTSTRAP_SETTINGS: Optional[dict[str, object]] = None
 # Symm-mem data and scale buffers the overlapped MoE ops quantize their MXFP8 dispatch inputs into.
 _SYM_DISPATCH_BUFFERS: Optional[MXFP8TensorStorage] = None
+# Input shape and dtype, and storage, of the last input quantized into _SYM_DISPATCH_BUFFERS.
+_SYM_DISPATCH_VIEW: Optional[tuple[tuple[torch.Size, torch.dtype], MXFP8TensorStorage]] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,9 +148,10 @@ class EpConfig:
 def _atexit_finalize() -> None:
     """Best-effort teardown at interpreter shutdown; swallows errors."""
     global _BOOTSTRAPPED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS, _SYM_DISPATCH_BUFFERS
+    global _SYM_DISPATCH_VIEW
     if _BOOTSTRAPPED:
         try:
-            _SYM_DISPATCH_BUFFERS = None
+            _SYM_DISPATCH_BUFFERS = _SYM_DISPATCH_VIEW = None
             tex.ep_finalize()
         except Exception:  # pylint: disable=broad-exception-caught
             import traceback
@@ -378,10 +381,11 @@ def ep_finalize() -> None:
     ``release_symm_mem_pool()`` before destroying the PG.
     """
     global _BOOTSTRAPPED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS, _SYM_DISPATCH_BUFFERS
+    global _SYM_DISPATCH_VIEW
     if not _BOOTSTRAPPED:
         return
     try:
-        _SYM_DISPATCH_BUFFERS = None
+        _SYM_DISPATCH_BUFFERS = _SYM_DISPATCH_VIEW = None
         # Deregister pooled symm-mem windows while the group's comm is still valid.
         release_symm_mem_pool()
         tex.ep_finalize()
@@ -1226,11 +1230,22 @@ def _sym_dispatch_buffers(device, quantizer: "Quantizer") -> Optional[MXFP8Tenso
     return _SYM_DISPATCH_BUFFERS
 
 
+def _sym_dispatch_storage(shape, dtype, quantizer: "MXFP8Quantizer") -> MXFP8TensorStorage:
+    """Storage of an input of ``shape`` and ``dtype`` quantized by the rowwise-only ``quantizer``
+    into the symm-mem dispatch buffers. Kept for the next input of the same shape and dtype."""
+    global _SYM_DISPATCH_VIEW
+    key = (shape, dtype)
+    if _SYM_DISPATCH_VIEW is None or _SYM_DISPATCH_VIEW[0] != key:
+        storage = _mxfp8_storage(_buffers(_SYM_DISPATCH_BUFFERS), shape, quantizer, dtype)
+        _SYM_DISPATCH_VIEW = (key, storage)
+    return _SYM_DISPATCH_VIEW[1]
+
+
 def _mxfp8_storage(
     buffers, shape, quantizer: "MXFP8Quantizer", fake_dtype=None
 ) -> MXFP8TensorStorage:
     """Rowwise MXFP8 storage of ``shape`` at the start of ``buffers``, a pair of uint8 data and
-    scale buffers."""
+    scale buffers, in the layout of ``quantizer``. It holds no quantizer."""
     data, scales = buffers
     for name, buf in (("data", data), ("scale", scales)):
         if buf.dtype != torch.uint8 or not buf.is_contiguous():
@@ -1247,7 +1262,7 @@ def _mxfp8_storage(
         None,
         None,
         quantizer.dtype,
-        quantizer,
+        None,
         False,
         fake_dtype=fake_dtype,
     )

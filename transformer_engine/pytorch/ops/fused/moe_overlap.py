@@ -25,7 +25,7 @@ from ...ep import (
     _moe_overlap_available,
     _moe_overlap_enabled,
     _sym_dispatch_buffers,
-    quantize_for_ep,
+    _sym_dispatch_storage,
 )
 from ...distributed_weight import is_distributed_weight
 from ...quantization import Recipe
@@ -124,7 +124,6 @@ class FusedMoE(FusedOperation):
         self._operands = _MXFP8Operands() if self._mxfp8 else _Bf16Operands()
         # The FC1 gate and up rows are whole halves instead of alternating 32-row blocks.
         self._glu_gate_then_up = activation.glu_interleave_size is None
-        self._weight_quantizers = {1: {}, 3: {}}
         # The dispatch and combine share one EpBuffer; it is read from basic_ops[0] at each forward.
 
     def fuser_forward(
@@ -138,11 +137,7 @@ class FusedMoE(FusedOperation):
         basic_op_kwargs: list[dict[str, Any]],
     ) -> tuple[torch.Tensor, Sequence[Sequence[torch.Tensor]]]:
         del prev_op_grad_output_quantizer, next_op_input_quantizer
-        if any(
-            key in kwargs
-            for kwargs in basic_op_kwargs
-            for key in (OUTPUT_BUFFER_KEY, GRAD_INPUT_BUFFER_KEY)
-        ):
+        if any(OUTPUT_BUFFER_KEY in kw or GRAD_INPUT_BUFFER_KEY in kw for kw in basic_op_kwargs):
             raise ValueError("FusedMoE allocates its outputs and gradients; it takes no buffers.")
         topk_idx, topk_weights = basic_op_extra_inputs[0]
 
@@ -153,11 +148,6 @@ class FusedMoE(FusedOperation):
         _validate_routing_inputs(topk_idx, topk_weights, device=buffer.device)
         if topk_idx.dtype not in (torch.int32, torch.int64):
             raise TypeError(f"topk_idx must be int32 or int64, got {topk_idx.dtype}.")
-        if not buffer.eager and buffer.recv_capacity_per_rank % _TILE != 0:
-            raise ValueError(
-                f"FusedMoE needs the recv rows ({buffer.recv_capacity_per_rank}) to be a"
-                f" multiple of {_TILE}."
-            )
         buffer.num_local_tokens = input_shape[0]
         buffer.topk_idx_dtype = topk_idx.dtype
 
@@ -176,14 +166,14 @@ class FusedMoE(FusedOperation):
                 " CUDA graph; bootstrap EP with recv_capacity_per_rank."
             )
         fc1_weight, fc2_weight = (self._weight_operands(idx, backward) for idx in (1, 3))
-        tokens, symm_input = operands.dispatch_input(_require_contiguous(input_, "input"), device)
+        tokens, transport = operands.dispatch_input(_require_contiguous(input_, "input"), device)
 
         # Eager sizes the recv rows in whole buckets, so the number of compiled GEMMs stays bounded.
         recv_tokens, recv_topk_weights, gemm_out, act_out = tex.ep_dispatch_gemm_fwd(
             buffer.handle_mem, topk_idx, tokens, topk_weights, operands.forward_weight(fc1_weight),
             tokens_per_expert, expert_token_offsets, buffer.top_k, buffer.alignment,
             buffer.total_recv_tokens, buffer.recv_capacity_per_rank, _EAGER_ROW_BUCKET,
-            *operands.recv_quantizers(), symm_input=symm_input,
+            *operands.recv_quantizers(), **transport,
             glu_gate_then_up=self._glu_gate_then_up,
         )  # fmt: skip
         rows = gemm_out.shape[0]
@@ -199,8 +189,9 @@ class FusedMoE(FusedOperation):
             recv_tokens, recv_topk_weights, gemm_out, act_out, fc1_weight, fc2_weight, backward
         )
         self._save_for_backward(
-            basic_op_ctxs, buffer, row_tensors, other_tensors, topk_weights, expert_token_offsets
-        )
+            basic_op_ctxs, buffer, row_tensors, other_tensors, topk_weights, expert_token_offsets,
+            backward,
+        )  # fmt: skip
         return result, [(tokens_per_expert, recv_topk_weights), (), (), (), ()]
 
     def _check_runtime_support(self) -> None:
@@ -216,13 +207,14 @@ class FusedMoE(FusedOperation):
             )
 
     def _save_for_backward(
-        self, basic_op_ctxs, buffer, row_tensors, other_tensors, topk_weights, expert_token_offsets
-    ):
-        """Save the tensors the backward reads, when any output needs a gradient. The operands of
-        the weight gradient of a frozen weight are not saved."""
+        self, basic_op_ctxs, buffer, row_tensors, other_tensors, topk_weights, expert_token_offsets,
+        backward,
+    ):  # fmt: skip
+        """Save the tensors the backward reads when ``backward`` (any output needs a gradient). The
+        operands of the weight gradient of a frozen weight are not saved."""
         _, fc1_op, _, fc2_op, _ = self.basic_ops
         fc1_ctx, fc2_ctx = basic_op_ctxs[1], basic_op_ctxs[3]
-        if any(ctx.requires_grad for ctx in basic_op_ctxs):
+        if backward:
             fc1_ctx.weight_requires_grad = fc1_op.weight.requires_grad
             fc2_ctx.weight_requires_grad = fc2_op.weight.requires_grad
             fc1_ctx.dtype = fc2_ctx.dtype = torch.bfloat16
@@ -259,9 +251,7 @@ class FusedMoE(FusedOperation):
         here. Prepared fresh at each forward."""
         fc_op = self.basic_ops[idx]
         if self._mxfp8:
-            return _mxfp8_weight_operands(
-                fc_op, fc_op.num_groups, for_backward, self._weight_quantizers[idx]
-            )
+            return _mxfp8_weight_operands(fc_op, fc_op.num_groups, for_backward)
         return _bf16_weight_operand(fc_op, fc_op.num_groups)
 
     def fuser_backward(
@@ -284,7 +274,7 @@ class FusedMoE(FusedOperation):
         expert_token_offsets = fc1_ctx.expert_token_offsets
         grad_result = _bf16_grad_output(grad_output)
         num_tokens = grad_result.shape[0]
-        grad_result, symm_input = operands.grad_input(grad_result, device)
+        grad_result, transport = operands.grad_input(grad_result, device)
 
         grad_expert_out, grad_gemm_out, act_columnwise = operands.backward_buffers(
             rows, hidden, ffn, device, fc1_ctx.weight_requires_grad, fc2_ctx.weight_requires_grad
@@ -301,7 +291,7 @@ class FusedMoE(FusedOperation):
             buffer.handle_mem, grad_result, saved.gemm_out, saved.recv_topk_weights,
             expert_token_offsets, saved.fc2_weight, grad_expert_out, grad_gemm_out,
             grad_recv_topk_weights, buffer.top_k, buffer.alignment, buffer.topk_idx_dtype,
-            act_out=act_columnwise, symm_input=symm_input,
+            act_out=act_columnwise, **transport,
             deterministic=_deterministic_algorithms_required(),
             glu_gate_then_up=self._glu_gate_then_up,
             wgrad_input=fc2_wgrad_input, weight_grad=fc2_weight_grads[0],
@@ -370,15 +360,16 @@ class _Bf16Operands:
 
     @staticmethod
     def dispatch_input(input_, device):
-        """Dispatch input and whether the dispatch reads it in place from a symm-mem window."""
+        """Dispatch input and the transport arguments of the dispatch call: none, as the BF16
+        transport reads the input as it is."""
         del device
-        return input_, False
+        return input_, {}
 
     @staticmethod
     def grad_input(grad, device):
         """Backward combine input (the result gradient), as ``dispatch_input``."""
         del device
-        return grad, False
+        return grad, {}
 
     @staticmethod
     def forward_weight(weight):
@@ -459,9 +450,9 @@ class _MXFP8Operands:
         self.gemm_columnwise = _mxfp8_quantizer(rowwise=False, columnwise=True, swizzled=True)
 
     def dispatch_input(self, input_, device):
-        """Forward dispatch input quantized to MXFP8, and whether the dispatch reads it in place
-        from a symm-mem window: the quantized rows are in the window whenever it exists, alike on
-        every rank."""
+        """Forward dispatch input and the transport arguments of the dispatch call, which quantizes
+        the input to MXFP8: into the symm-mem window, which the dispatch then reads in place,
+        whenever the window exists, alike on every rank."""
         return self._transport_input(input_, self.dispatch_transport, device)
 
     def grad_input(self, grad, device):
@@ -470,9 +461,14 @@ class _MXFP8Operands:
 
     @staticmethod
     def _transport_input(input_, quantizer, device):
-        window = _sym_dispatch_buffers(device, quantizer)
-        quantized, _ = quantize_for_ep(input_, quantizer, window)
-        return quantized, window is not None
+        out = _sym_dispatch_buffers(device, quantizer)
+        if out is not None:
+            out = _sym_dispatch_storage(input_.shape, input_.dtype, quantizer)
+        return input_, {
+            "transport_quantizer": quantizer,
+            "transport_out": out,
+            "symm_input": out is not None,
+        }
 
     @staticmethod
     def forward_weight(weight):
@@ -534,7 +530,7 @@ class _MXFP8Operands:
         parts are the operands of the weight gradients, so a frozen weight does not get them."""
 
         def empty(quantizer, cols):
-            return quantizer.make_empty((rows, cols), dtype=torch.bfloat16, device=device)
+            return tex.ep_empty_operand(quantizer, rows, cols, device)
 
         return (
             empty(
@@ -549,7 +545,7 @@ class _MXFP8Operands:
         """Input of the FC1 weight gradient: the received rows, whose columnwise data the call
         writes from their rowwise copy. The rowwise half keeps compact scales although the storage
         is marked swizzled."""
-        x_col = self.gemm_columnwise.make_empty((rows, hidden), dtype=torch.bfloat16, device=device)
+        x_col = tex.ep_empty_operand(self.gemm_columnwise, rows, hidden, device)
         return _make_mxfp8_storage(
             recv_tokens._rowwise_data,
             recv_tokens._rowwise_scale_inv,
@@ -607,47 +603,26 @@ def _make_mxfp8_storage(
 
 
 def _mxfp8_weight_operands(
-    fc_op: GroupedLinear, num_groups: int, columnwise: bool, quantizer_cache: dict
+    fc_op: GroupedLinear, num_groups: int, columnwise: bool
 ) -> _MXFP8WeightOperands:
     """MXFP8 GEMM operands of the weight, with the columnwise ones when asked; data is flat and the
     bindings shape it as [num_groups, out_features, in_features]. BF16 weights are quantized with
-    GEMM-swizzled scales; the scales of MXFP8 weight parameters are swizzled into a copy.
-    ``quantizer_cache`` keeps the quantizer copy of BF16 weights per direction until the op's
-    quantizer changes, as after a recipe change."""
+    GEMM-swizzled scales by the op's weight quantizer; the scales of MXFP8 weight parameters are
+    swizzled into new buffers."""
     weight = fc_op.weight
     if weight.quantizer is not None:
         # Only add usages, never drop: later weight updates keep what this op needs.
         weight.quantizer.set_usage(rowwise=True, columnwise=True if columnwise else None)
         if columnwise and weight.columnwise_data is None:
             raise RuntimeError("FusedMoE needs columnwise data in the MXFP8 weight parameters.")
-        weight = weight.copy()
-        tex.grouped_swizzle_for_gemm(weight, rowwise=True, columnwise=columnwise)
+        quantizer = None
     else:
-        base = fc_op.get_quantizer("forward", 1)
-        cached = quantizer_cache.get(columnwise)
-        if cached is None or cached[0] is not base:
-            quantizer = base.copy()
-            quantizer.set_usage(rowwise=True, columnwise=columnwise)
-            quantizer.optimize_for_gemm = True
-            cached = quantizer_cache[columnwise] = (base, quantizer)
-        quantizer = cached[1]
-        weight = tex.group_quantize(
-            weight.rowwise_data.view(weight.logical_shape), quantizer, num_groups, None
-        )
-    uint8 = torch.uint8
+        quantizer = fc_op.get_quantizer("forward", 1)
+        quantizer.set_usage(rowwise=True, columnwise=columnwise)
+        quantizer.optimize_for_gemm = True
+        weight = weight.rowwise_data.view(weight.logical_shape)
     return _MXFP8WeightOperands(
-        _make_mxfp8_storage(weight.rowwise_data.view(uint8), weight.scale_inv, swizzled=True),
-        (
-            _make_mxfp8_storage(
-                columnwise=(
-                    weight.columnwise_data.view(uint8),
-                    weight.columnwise_scale_inv,
-                ),
-                swizzled=True,
-            )
-            if columnwise
-            else None
-        ),
+        *tex.ep_mxfp8_weight_operands(weight, quantizer, num_groups, columnwise)
     )
 
 
