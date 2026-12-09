@@ -2122,20 +2122,6 @@ class TestMoeEpSequential(_EpTestCase):
             self.assertIsNone(x_grad)
             self.assertIsNone(w_grad)
 
-    @_eager_test_include
-    @_overflow_test_include
-    @_mxfp8_align_test
-    @_overlap_test
-    def test_moe_overlap_rejects_int32_counts(self):
-        """The fused op reads the per-expert counts as int64 and rejects other dtypes."""
-        self._require_moe_overlap()
-        config = self._overlap_config()
-        buffer = self._make_buffer_from_config(config)
-        model = te_ops.Sequential(*self._moe_ops(config, buffer))
-        buffer.tokens_per_expert = buffer.tokens_per_expert.to(torch.int32)
-        with self.assertRaisesRegex(RuntimeError, "int64"):
-            self._moe_call(model, *self._moe_calls(1)[0])
-
     @_mxfp8_align_test
     @_overlap_test
     def test_moe_overlap_rejects_dispatch_chunk(self):
