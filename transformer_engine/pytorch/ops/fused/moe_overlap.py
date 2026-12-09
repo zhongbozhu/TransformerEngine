@@ -165,6 +165,16 @@ class FusedMoE(FusedOperation):
                 "Eager FusedMoE reads the recv total on the host and cannot be captured in a"
                 " CUDA graph; bootstrap EP with recv_capacity_per_rank."
             )
+        counts_ready = None
+        if buffer.eager:
+            # Exchange the counts first, so the operand quantization below runs on the GPU while the
+            # dispatch call waits for the recv total.
+            tex.ep_prepare(
+                buffer.handle_mem, topk_idx, tokens_per_expert, buffer.top_k, buffer.alignment,
+                buffer.total_recv_tokens, expert_token_offsets[:-1],
+            )  # fmt: skip
+            counts_ready = torch.cuda.Event()
+            counts_ready.record()
         fc1_weight, fc2_weight = (self._weight_operands(idx, backward) for idx in (1, 3))
         tokens, transport = operands.dispatch_input(_require_contiguous(input_, "input"), device)
 
@@ -174,7 +184,7 @@ class FusedMoE(FusedOperation):
             tokens_per_expert, expert_token_offsets, buffer.top_k, buffer.alignment,
             buffer.total_recv_tokens, buffer.recv_capacity_per_rank, _EAGER_ROW_BUCKET,
             *operands.recv_quantizers(), **transport,
-            glu_gate_then_up=self._glu_gate_then_up,
+            glu_gate_then_up=self._glu_gate_then_up, counts_ready=counts_ready,
         )  # fmt: skip
         rows = gemm_out.shape[0]
         expert_out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)

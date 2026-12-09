@@ -1041,8 +1041,9 @@ py::tuple ep_mxfp8_weight_operands(const py::object& weight, const py::object& q
 // ones torch tensors; every operand of a call is of the one kind. The weights are
 // [experts, out_features, in_features]. The call allocates and returns the recv tokens, recv
 // routing weights, GEMM output and activation output: with recv_rows of rows, or, when it is
-// omitted (eager), of the recv total rounded up to a multiple of row_bucket. Eager runs the prepare
-// here and syncs the stream to read the total, which total_recv_tokens, pinned host memory, takes.
+// omitted (eager), of the recv total rounded up to a multiple of row_bucket. Eager reads the total
+// that the caller's ep_prepare (with the expert starts into expert_token_offsets) wrote into
+// total_recv_tokens, pinned host memory, once counts_ready, an event recorded after it, completes.
 // The recv tokens and the activation output are MXFP8 tensors of the given quantizers, or BF16
 // when those are None. With transport_quantizer, BF16 tokens are quantized here (transport_input).
 py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::object tokens,
@@ -1052,7 +1053,8 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
                                at::Tensor total_recv_tokens, std::optional<int64_t> recv_rows,
                                int64_t row_bucket, py::object recv_quantizer,
                                py::object act_quantizer, bool symm_input, bool glu_gate_then_up,
-                               py::object transport_quantizer, py::object transport_out) {
+                               py::object transport_quantizer, py::object transport_out,
+                               py::object counts_ready) {
   check_cuda_operands({{"handle_mem", operand(handle_mem)},
                        {"topk_idx", operand(topk_idx)},
                        {"topk_weights", operand(topk_weights)},
@@ -1090,15 +1092,11 @@ py::tuple ep_dispatch_gemm_fwd(at::Tensor handle_mem, at::Tensor topk_idx, py::o
     NVTE_CHECK(total_recv_tokens.is_pinned() && total_recv_tokens.scalar_type() == at::kLong,
                "eager total_recv_tokens must be an int64 pinned host tensor");
     NVTE_CHECK(row_bucket > 0, "row_bucket must be positive");
-    {
-      // The prepare writes the total straight into the pinned host tensor (UVA), so the sync makes
-      // it host-readable with no copy. It also writes the expert starts into the offsets.
-      py::gil_scoped_release release;
-      ep_prepare(handle_mem, topk_idx, tokens_per_expert, top_k,
-                 dispatch_output_per_expert_alignment, total_recv_tokens,
-                 expert_token_offsets.slice(0, 0, expert_token_offsets.numel() - 1));
-      NVTE_CHECK_CUDA(cudaStreamSynchronize(stream));
-    }
+    NVTE_CHECK(!counts_ready.is_none(),
+               "eager needs counts_ready, an event recorded after the prepare");
+    // The prepare writes the total straight into the pinned host tensor (UVA), so waiting for the
+    // event makes it host-readable with no copy. The event wait releases the GIL.
+    counts_ready.attr("synchronize")();
     const int64_t total = *total_recv_tokens.data_ptr<int64_t>();
     rows = std::max<int64_t>((total + row_bucket - 1) / row_bucket, 1) * row_bucket;
   }
@@ -1371,7 +1369,7 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("row_bucket") = 1, py::arg("recv_quantizer") = py::none(),
         py::arg("act_quantizer") = py::none(), py::arg("symm_input") = false,
         py::arg("glu_gate_then_up") = false, py::arg("transport_quantizer") = py::none(),
-        py::arg("transport_out") = py::none());
+        py::arg("transport_out") = py::none(), py::arg("counts_ready") = py::none());
   m.def("ep_combine_gemm_fwd", &ep_combine_gemm_fwd, "EP second GEMM overlapped with the combine",
         py::arg("handle_mem"), py::arg("gemm_in"), py::arg("expert_token_offsets"),
         py::arg("weight"), py::arg("expert_out"), py::arg("result"), py::arg("top_k"),
