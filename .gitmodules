@@ -6,4 +6,5 @@
 	url = https://github.com/NVIDIA/cutlass.git
 [submodule "3rdparty/nccl-extensions"]
 	path = 3rdparty/nccl-extensions
-	url = https://github.com/NVIDIA/nccl-extensions.git
+	url = https://github.com/phu0ngng/nccl-extensions.git
+	branch = integ/te-moe-overlap
