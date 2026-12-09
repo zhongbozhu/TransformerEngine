@@ -76,11 +76,11 @@ COMM_SMS = tuple(int(sms) for sms in os.environ.get("NVTE_EP_COMM_SMS", "0,0,0,0
 if len(COMM_SMS) != 4:
     raise ValueError(f"NVTE_EP_COMM_SMS needs 4 comma-separated counts, got {COMM_SMS}")
 # Overlap tuning of the group (NVTE_EP_OVERLAP_CONFIG=combine_chunk_hidden,push_last_chunk_sms,
-# reduce_last_chunk_sms,dispatch_chunk_tokens); unset keeps the ep_bootstrap defaults.
+# reduce_last_chunk_sms); unset keeps the ep_bootstrap defaults.
 OVERLAP_CONFIG = None
 if os.environ.get("NVTE_EP_OVERLAP_CONFIG"):
-    _hidden, _push, _reduce, _dispatch = map(int, os.environ["NVTE_EP_OVERLAP_CONFIG"].split(","))
-    OVERLAP_CONFIG = EpOverlapConfig(_dispatch, _hidden, _push, _reduce)
+    _hidden, _push, _reduce = map(int, os.environ["NVTE_EP_OVERLAP_CONFIG"].split(","))
+    OVERLAP_CONFIG = EpOverlapConfig(_hidden, _push, _reduce)
 # NCCL EP SM-count variable set at ep_bootstrap, which the overlapped ops reject.
 DISPATCH_SMS_ENV = os.environ.get("NCCL_EP_DISPATCH_SMS")
 
@@ -2121,21 +2121,6 @@ class TestMoeEpSequential(_EpTestCase):
         else:
             self.assertIsNone(x_grad)
             self.assertIsNone(w_grad)
-
-    @_mxfp8_align_test
-    @_overlap_test
-    def test_moe_overlap_rejects_dispatch_chunk(self):
-        """A dispatch chunk other than the alignment, set through the group's overlap config, is
-        rejected when the overlapped op runs. Runs in the pass that sets such a chunk."""
-        chunk = OVERLAP_CONFIG.dispatch_chunk_tokens if OVERLAP_CONFIG is not None else 0
-        if chunk in (0, OVERLAP_ALIGNMENT):
-            self.skipTest("needs NVTE_EP_OVERLAP_CONFIG with a dispatch chunk other than 256")
-        self._require_moe_overlap()
-        config = self._overlap_config()
-        model = te_ops.Sequential(*self._moe_ops(config, self._make_buffer_from_config(config)))
-        tokens, topk_idx, w, _ = self._moe_calls(1)[0]
-        with self.assertRaisesRegex(RuntimeError, "dispatch_chunk_tokens"):
-            self._moe_call(model, tokens, topk_idx, w, None)
 
     @_mxfp8_align_test
     @_overlap_test

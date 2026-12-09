@@ -37,40 +37,6 @@ extern "C" {
  * zero-defaults the rest; struct_size 0 means the base layout. Append new
  * fields at the end only; never reorder, resize, or remove existing ones. */
 
-/*! \brief SM budgets of the NCCL EP kernels per pass direction, for every EP op of the group.
- *  0 (default) inherits: a forward count from num_comm_sms, a backward count from the forward
- *  count of the same kind. Each ep_gemm.h call runs its GEMM on the SMs its NCCL EP call leaves.
- *  Embedded as the trailing member of NVTEEpGroupConfig; append new budgets at the end only. */
-typedef struct {
-  /*! Forward dispatch: nvte_ep_dispatch(_v2), nvte_ep_prepare_and_dispatch,
-   *  nvte_ep_dispatch_gemm_fwd. */
-  int dispatch_fwd_num_sms;
-  /*! Forward combine: nvte_ep_combine(_v2), nvte_ep_combine_gemm_fwd. */
-  int combine_fwd_num_sms;
-  /*! Backward dispatch, which carries the combine's gradient: nvte_ep_combine_bwd(_v2),
-   *  nvte_ep_combine_gemm_bwd. */
-  int dispatch_bwd_num_sms;
-  /*! Backward combine, which carries the dispatch's gradient: nvte_ep_dispatch_bwd(_v2),
-   *  nvte_ep_dispatch_gemm_bwd. */
-  int combine_bwd_num_sms;
-} NVTEEpSmConfig;
-
-/*! \brief Tuning for the signaled overlap ops (ep_gemm.h); the plain EP ops ignore it. 0 (default)
- *  takes the backend default. Trailing member of NVTEEpGroupConfig; append new fields only. */
-typedef struct {
-  /*! Recv rows per dispatch flag. 0 takes the alignment; must equal the alignment for now. */
-  int dispatch_chunk_tokens;
-  /*! Hidden columns per combine flag. 0 takes one push tile (<= 1024); else a multiple of 256
-   *  within the hidden dimension. */
-  int combine_chunk_hidden;
-  /*! SMs that push the combine's last chunk; the combine splits only when set. 0 leaves
-   *  NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS to the environment. Same on every rank. */
-  int combine_push_last_chunk_sms;
-  /*! SMs that reduce the combine's last chunk. 0 leaves NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS
-   *  to the environment. */
-  int combine_reduce_last_chunk_sms;
-} NVTEEpOverlapConfig;
-
 /*! \brief Group-level EP configuration (fixed for the EP group lifetime). */
 typedef struct {
   /*! Struct size in bytes, or 0 for the base layout. Set to
@@ -104,10 +70,31 @@ typedef struct {
   /*! Recv overflow policy. Nonzero drops tokens past max_recv_tokens_per_rank
    *  and continues; 0 (default) traps. Not supported in eager mode. */
   int drop_on_overflow;
-  /*! Per-kernel SM budgets. All-zero (default) inherits num_comm_sms. */
-  NVTEEpSmConfig sm_config;
-  /*! Signaled overlap-op tuning. All-zero (default) takes the backend defaults. */
-  NVTEEpOverlapConfig overlap_config;
+  /* SM budgets of the NCCL EP kernels per pass direction, for every EP op of the group. 0 (default)
+   * inherits: a forward count from num_comm_sms, a backward count from the forward count of the same
+   * kind. Each ep_gemm.h call runs its GEMM on the SMs its NCCL EP call leaves. */
+  /*! Forward dispatch: nvte_ep_dispatch(_v2), nvte_ep_prepare_and_dispatch,
+   *  nvte_ep_dispatch_gemm_fwd. */
+  int dispatch_fwd_num_sms;
+  /*! Forward combine: nvte_ep_combine(_v2), nvte_ep_combine_gemm_fwd. */
+  int combine_fwd_num_sms;
+  /*! Backward dispatch, which carries the combine's gradient: nvte_ep_combine_bwd(_v2),
+   *  nvte_ep_combine_gemm_bwd. */
+  int dispatch_bwd_num_sms;
+  /*! Backward combine, which carries the dispatch's gradient: nvte_ep_dispatch_bwd(_v2),
+   *  nvte_ep_dispatch_gemm_bwd. */
+  int combine_bwd_num_sms;
+  /* Tuning for the signaled overlap ops (ep_gemm.h); the plain EP ops ignore it. 0 (default) takes
+   * the backend default. */
+  /*! Hidden columns per combine flag. 0 takes one push tile (<= 1024); else a multiple of 256
+   *  within the hidden dimension. */
+  int combine_chunk_hidden;
+  /*! SMs that push the combine's last chunk; the combine splits only when set. 0 leaves
+   *  NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS to the environment. Same on every rank. */
+  int combine_push_last_chunk_sms;
+  /*! SMs that reduce the combine's last chunk. 0 leaves NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS
+   *  to the environment. */
+  int combine_reduce_last_chunk_sms;
 } NVTEEpGroupConfig;
 
 /*! \brief Per-layer configuration consumed by nvte_ep_handle_mem_size,

@@ -223,7 +223,6 @@ def test_moe_overlap_unsupported_reason(monkeypatch, config_overrides, reason_ov
         {"overlap_config": ("EpOverlapConfig", {"combine_chunk_hidden": -256})},
         {"overlap_config": ("EpOverlapConfig", {"combine_push_last_chunk_sms": -1})},
         {"overlap_config": ("EpOverlapConfig", {"combine_reduce_last_chunk_sms": -1})},
-        {"overlap_config": ("EpOverlapConfig", {"dispatch_chunk_tokens": -256})},
     ],
 )
 def test_ep_bootstrap_rejects_negative_budgets(config):

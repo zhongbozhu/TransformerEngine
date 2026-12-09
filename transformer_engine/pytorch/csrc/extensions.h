@@ -770,12 +770,12 @@ int64_t get_nccl_comm_ptr(c10d::ProcessGroup *process_group);
 // ``group_name`` is the PG name used by the symm-mem window resolver.
 // ``zero_copy`` is forwarded into ``NVTEEpGroupConfig.zero_copy``.
 // ``sm_config``: dispatch fwd, combine fwd, dispatch bwd, combine bwd SM counts.
-// ``overlap_config``: dispatch chunk tokens, combine chunk hidden, push and reduce last-chunk SMs.
+// ``overlap_config``: combine chunk hidden, push and reduce last-chunk SMs.
 void ep_initialize(uintptr_t comm_ptr, const std::string &group_name, int64_t num_experts,
                    int64_t max_tokens_per_rank, int64_t max_recv_tokens_per_rank,
                    int64_t hidden_dim, int64_t max_num_sms, pybind11::object max_token_dtype,
                    bool zero_copy, int64_t num_topk, bool drop_on_overflow,
-                   std::array<int64_t, 4> sm_config, std::array<int64_t, 4> overlap_config);
+                   std::array<int64_t, 4> sm_config, std::array<int64_t, 3> overlap_config);
 
 void ep_finalize();
 

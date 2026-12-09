@@ -11,29 +11,40 @@ import os
 import pytest
 import torch
 
-# The optional CuTeDSL dependencies are imported only when the overlap is requested, where a
-# missing one fails the module.
+# The optional CuTeDSL dependencies are imported only when the overlapped ops can run, so this test
+# collects (and skips) rather than erroring when they are unavailable.
 OVERLAP = os.environ.get("NVTE_MOE_OVERLAP", "0") != "0"
+_OVERLAP_AVAILABLE = False
 if OVERLAP:
     import ctypes
 
     import tvm_ffi
 
     import transformer_engine.pytorch  # pylint: disable=unused-import
-    from transformer_engine.common.CuTeDSL.ep_gemm import (
-        combine_gemm,
-        dispatch_gemm,
-        wgrad_gemm,
-    )
+    from transformer_engine.pytorch.ep import _moe_overlap_available
+
+    if _moe_overlap_available():
+        try:
+            from transformer_engine.common.CuTeDSL.ep_gemm import (
+                combine_gemm,
+                dispatch_gemm,
+                wgrad_gemm,
+            )
+
+            _OVERLAP_AVAILABLE = True
+        except ImportError:
+            # The nvidia-cutlass-dsl backend is not installed.
+            _OVERLAP_AVAILABLE = False
 
 requires_kernels = pytest.mark.skipif(
-    not OVERLAP
-    or not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
-    reason="the kernels need NVTE_MOE_OVERLAP=1 and SM 10.0, 10.3 or 10.7",
+    not _OVERLAP_AVAILABLE,
+    reason=(
+        "the overlapped MoE GEMMs need NVTE_MOE_OVERLAP=1, SM 10.0, 10.3 or 10.7, "
+        "nvidia-cudnn-frontend 1.35.0 or newer and the nvidia-cutlass-dsl backend"
+    ),
 )
 
-TILE = dispatch_gemm.ROWS_PER_TILE if OVERLAP else 128
+TILE = dispatch_gemm.ROWS_PER_TILE if _OVERLAP_AVAILABLE else 128
 # Expert rows: an empty expert, and experts shorter than the others.
 ROWS = [2 * TILE, TILE, 0, 3 * TILE]
 ROWS_SHORT = [TILE, 0, 2 * TILE, TILE]

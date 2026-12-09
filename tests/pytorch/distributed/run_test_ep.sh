@@ -174,15 +174,12 @@ else
   run_pass "overlap" 0 0 0 1 0 1
   run_pass "overlap_eager" 0 1 0 1 0 1
   run_pass "overlap_overflow" 0 0 1 1 0 1
-  # NVTE_EP_OVERLAP_CONFIG: combine_chunk_hidden,push_last_chunk_sms,reduce_last_chunk_sms,
-  # dispatch_chunk_tokens. NVTE_EP_COMM_SMS: SMs of the dispatch fwd, combine fwd, dispatch bwd and
-  # combine bwd (the pass skips without NCCL EP backward SM budgets). Two 256-column combine chunks
-  # per row, then a hidden size with a shorter last chunk, split across SMs.
-  NVTE_EP_OVERLAP_CONFIG=256,0,0,0 NVTE_EP_COMM_SMS=12,20,24,16 run_pass "overlap_split" 0 0 0 1 0 1
-  NVTE_EP_OVERLAP_CONFIG=512,16,8,0 NVTE_EP_HIDDEN_DIM=1536 run_pass "overlap_h1536" 0 0 0 1 0 1
-  # A dispatch chunk other than the alignment is rejected; only that test runs, with no fused op.
-  NVTE_EP_OVERLAP_CONFIG=0,0,0,128 NVTE_EP_TEST_FILTER=test_moe_overlap_rejects_dispatch_chunk \
-    run_pass "overlap_dispatch_chunk" 0 0 0 1 0 1 0
+  # NVTE_EP_OVERLAP_CONFIG: combine_chunk_hidden,push_last_chunk_sms,reduce_last_chunk_sms.
+  # NVTE_EP_COMM_SMS: SMs of the dispatch fwd, combine fwd, dispatch bwd and combine bwd (the pass
+  # skips without NCCL EP backward SM budgets). Two 256-column combine chunks per row, then a hidden
+  # size with a shorter last chunk, split across SMs.
+  NVTE_EP_OVERLAP_CONFIG=256,0,0 NVTE_EP_COMM_SMS=12,20,24,16 run_pass "overlap_split" 0 0 0 1 0 1
+  NVTE_EP_OVERLAP_CONFIG=512,16,8 NVTE_EP_HIDDEN_DIM=1536 run_pass "overlap_h1536" 0 0 0 1 0 1
   # An NCCL EP SM-count variable set at bootstrap is rejected; only that test runs, with no fused op.
   NCCL_EP_DISPATCH_SMS=16 NVTE_EP_TEST_FILTER=test_moe_overlap_rejects_sm_env \
     run_pass "overlap_sm_env" 0 0 0 1 0 1 0

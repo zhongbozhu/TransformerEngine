@@ -36,8 +36,8 @@ namespace {
 constexpr size_t kWorkspaceAlign = 128;
 // What a missing CuTeDSL kernel needs.
 constexpr const char* kCutedslNeeds =
-    "needs NVTE_MOE_OVERLAP=1, nvidia-cudnn-frontend 1.35.0 or newer with the EP grouped GEMM "
-    "kernels, and SM 10.0, 10.3 or 10.7";
+    "needs nvidia-cudnn-frontend 1.35.0 or newer with the EP grouped GEMM kernels, the "
+    "nvidia-cutlass-dsl backend, and SM 10.0, 10.3 or 10.7";
 using ep::check_expert_token_offsets;
 using ep::check_mxfp8_dims;
 using ep::kClusterSize;
@@ -80,14 +80,14 @@ struct EpGemmContext {
   // max_recv_tokens_per_rank == 0: the caller sized the recv buffers with nvte_ep_prepare.
   bool eager;
 
+  // The per-expert slab alignment, which is also the rows the dispatch writes per readiness flag
+  // and the GEMM waits on.
   size_t alignment() const { return layer_cfg.dispatch_output_per_expert_alignment; }
-  // Rows the dispatch writes per readiness flag and the GEMM waits on.
-  size_t signal_unit_tokens() const { return alignment(); }
 };
 
 // comm_sms: the group's SM count of the NCCL EP call that the entry point overlaps; the GEMM runs
 // on the other SMs.
-EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpSmConfig::*comm_sms) {
+EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpGroupConfig::*comm_sms) {
   const NVTEEpLayerConfig cfg = ep::normalize_layer_config(layer_cfg);
   const size_t alignment = cfg.dispatch_output_per_expert_alignment;
   NVTE_CHECK(alignment == kRowsPerTile, "dispatch_output_per_expert_alignment must be ",
@@ -101,7 +101,7 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpSmConfi
              "the overlapped ops split the SMs by the ep_bootstrap counts; unset ",
              backend.sm_count_env(), " before ep_bootstrap");
   const int sm_count = transformer_engine::cuda::sm_count();
-  const int comm_sms_count = group.sm_config.*comm_sms;
+  const int comm_sms_count = group.*comm_sms;
   NVTE_CHECK(sm_count - comm_sms_count >= static_cast<int>(kClusterSize), "fewer than ",
              kClusterSize, " SMs left beside the ", comm_sms_count, " communication SMs");
   // The GEMM tails take the clusters of every SM.
@@ -110,13 +110,7 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpSmConfi
   NVTE_CHECK(max_clusters == sm_count / static_cast<int>(kClusterSize), "the device runs ",
              max_clusters, " clusters of ", kClusterSize, " SMs at once, not ", sm_count, " / ",
              kClusterSize);
-  // The dispatch writes one flag per alignment rows and the GEMM waits on it. dispatch_chunk_tokens
-  // is a placeholder: the kernel honors only the alignment until it supports coarser granularity.
-  const int dispatch_chunk = group.overlap_config.dispatch_chunk_tokens;
-  NVTE_CHECK(dispatch_chunk == 0 || static_cast<size_t>(dispatch_chunk) == alignment,
-             "dispatch_chunk_tokens (", dispatch_chunk,
-             ") is not supported yet: set it to the alignment (", alignment,
-             ") or leave it 0 until the dispatch kernel supports coarser granularity");
+  // The dispatch writes one flag per alignment rows and the GEMM waits on it.
   EpGemmContext ctx{backend,
                     group,
                     cfg,
@@ -135,8 +129,8 @@ void check_2d(const NVTETensor t, size_t rows, size_t cols, const char* name) {
 
 // Rows: the group capacity, or any multiple of the flag rows in eager mode.
 void check_rows(const EpGemmContext& ctx, size_t rows, const char* name) {
-  NVTE_CHECK(rows % ctx.signal_unit_tokens() == 0, name, " rows (", rows,
-             ") must be a multiple of ", ctx.signal_unit_tokens());
+  NVTE_CHECK(rows % ctx.alignment() == 0, name, " rows (", rows, ") must be a multiple of ",
+             ctx.alignment());
   NVTE_CHECK(ctx.eager || rows == static_cast<size_t>(ctx.group.max_recv_tokens_per_rank), name,
              " has ", rows, " rows, max_recv_tokens_per_rank is ",
              ctx.group.max_recv_tokens_per_rank);
@@ -164,7 +158,7 @@ ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows
                                  n,
                                  num_experts,
                                  ctx.num_clusters,
-                                 combine_chunk(n, ctx.group.overlap_config.combine_chunk_hidden),
+                                 combine_chunk(n, ctx.group.combine_chunk_hidden),
                                  true,
                                  false,
                                  scaling_mode,
@@ -217,7 +211,7 @@ ep::EpCombineGemmConfig dispatch_bwd_config(const EpGemmContext& ctx, size_t row
                                             size_t hidden, size_t num_experts,
                                             NVTEScalingMode scaling_mode, bool with_wgrad) {
   const bool plain = dispatch_bwd_plain(ctx, with_wgrad);
-  const size_t chunk = combine_chunk(hidden, ctx.group.overlap_config.combine_chunk_hidden);
+  const size_t chunk = combine_chunk(hidden, ctx.group.combine_chunk_hidden);
   return ep::EpCombineGemmConfig{rows,
                                  k,
                                  hidden,
@@ -544,8 +538,10 @@ void launch_requant(NVTETensor t, const GemmScratch& scratch, size_t rows, size_
   NVTE_CHECK(ok, "the EP MXFP8 requant is not available: ", kCutedslNeeds);
 }
 
-// Bytes of the chained weight-gradient workspace over num_experts slabs of [m, n], as make_wgrad
-// sizes it, maximized over the output precisions.
+// Bytes of the chained weight-gradient workspace over num_experts slabs of [m, n], maximized over
+// every variant make_wgrad / launch_wgrad can select: output precision, whether the gradient is
+// accumulated, and whether a BF16 launch waits on the dispatch flags. These pick different kernels
+// with different workspace sizes, so the allocation must cover them all.
 size_t wgrad_workspace_bytes(const EpGemmContext& ctx, size_t rows, size_t m, size_t n,
                              size_t num_experts, NVTEScalingMode scaling_mode) {
   const size_t routed_tokens =
@@ -553,29 +549,34 @@ size_t wgrad_workspace_bytes(const EpGemmContext& ctx, size_t rows, size_t m, si
   size_t bytes = 0;
   std::string skipped;  // why the last variant was left out
   for (const bool fp32_out : {false, true}) {
-    const ep::EpWgradConfig config{rows,
-                                   m,
-                                   n,
-                                   num_experts,
-                                   1,
-                                   fp32_out,
-                                   false,
-                                   false,
-                                   0,
-                                   scaling_mode,
-                                   ctx.alignment(),
-                                   routed_tokens};
-    // A variant the device does not support (e.g. the SM 10.7 FP32 MXFP8 weight gradient at or
-    // below 256 rows) throws a TVM-FFI error while building; skip it.
-    try {
-      const auto layout = config.workspace_layout();
-      if (layout.has_value()) {
-        bytes = std::max(bytes, layout->total_bytes);
-      } else {
-        skipped = "its workspace layout is not available";
+    for (const bool accumulate : {false, true}) {
+      for (const size_t signal_unit_tokens : {size_t{0}, ctx.alignment()}) {
+        const ep::EpWgradConfig config{rows,
+                                       m,
+                                       n,
+                                       num_experts,
+                                       1,
+                                       fp32_out,
+                                       accumulate,
+                                       false,
+                                       signal_unit_tokens,
+                                       scaling_mode,
+                                       ctx.alignment(),
+                                       routed_tokens};
+        // A variant the device or scaling mode does not support (e.g. the SM 10.7 FP32 MXFP8 weight
+        // gradient at or below 256 rows, or an MXFP8 launch that waits on flags) throws a TVM-FFI
+        // error while building; skip it.
+        try {
+          const auto layout = config.workspace_layout();
+          if (layout.has_value()) {
+            bytes = std::max(bytes, layout->total_bytes);
+          } else {
+            skipped = "its workspace layout is not available";
+          }
+        } catch (const tvm::ffi::Error& e) {
+          skipped = e.message();
+        }
       }
-    } catch (const tvm::ffi::Error& e) {
-      skipped = e.message();
     }
   }
   NVTE_CHECK(bytes > 0, "no EP weight-gradient GEMM supports weight gradients of [", m, ", ", n,
@@ -613,17 +614,17 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
 
   // Forward dispatch: FC1 + SwiGLU, no weight gradient.
   {
-    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::dispatch_fwd_num_sms);
+    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms);
     consider(dispatch_fwd_config(ctx, rows, hidden_dim, 2 * ffn_dim, ne, mx), {ne, rows});
   }
   // Forward combine: FC2.
   {
-    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::combine_fwd_num_sms);
+    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::combine_fwd_num_sms);
     consider(combine_fwd_config(ctx, rows, ffn_dim, hidden_dim, ne, mx), {ne, rows});
   }
   // Backward combine: FC2 dgrad + SwiGLU backward, with the FC2 weight gradient [hidden, ffn].
   {
-    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::dispatch_bwd_num_sms);
+    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
     ScratchSpec spec{ne, rows};
     spec.wgrad_bytes = wg ? wgrad_workspace_bytes(ctx, rows, hidden_dim, ffn_dim, ne, mx) : 0;
     // Size both the atomic and the deterministic routing-weight gradient.
@@ -637,9 +638,9 @@ size_t nvte_ep_overlap_workspace_size(size_t hidden_dim, size_t ffn_dim, size_t 
   }
   // Backward dispatch: FC1 dgrad, with the FC1 weight gradient [2 * ffn, hidden].
   {
-    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::combine_bwd_num_sms);
+    const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms);
     const bool plain = dispatch_bwd_plain(ctx, wg);
-    const size_t chunk = combine_chunk(hidden_dim, ctx.group.overlap_config.combine_chunk_hidden);
+    const size_t chunk = combine_chunk(hidden_dim, ctx.group.combine_chunk_hidden);
     ScratchSpec spec{ne, rows};
     spec.wgrad_bytes = wg ? wgrad_workspace_bytes(ctx, rows, 2 * ffn_dim, hidden_dim, ne, mx) : 0;
     spec.chunk_flag_words =
@@ -662,7 +663,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   using namespace transformer_engine;
   NVTE_CHECK(activation == NVTE_Activation_Type::SWIGLU,
              "nvte_ep_dispatch_gemm_fwd supports only the SwiGLU activation");
-  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::dispatch_fwd_num_sms);
+  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::dispatch_fwd_num_sms);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
 
@@ -718,7 +719,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   }
   GemmScratch scratch =
       claim_scratch(ws_base, ws_bytes, layout.total_bytes, ScratchSpec{num_experts, rows});
-  scratch.init_tile_flags(layout, rows / ctx.signal_unit_tokens());
+  scratch.init_tile_flags(layout, rows / ctx.alignment());
   // NCCL EP writes the expert starts, expert_offsets[0, num_experts), and the padded counts.
   scratch.bind_expert_offsets(expert_token_offsets);
   TensorWrapper expert_starts(scratch.expert_offsets, std::vector<size_t>{num_experts},
@@ -728,7 +729,7 @@ void nvte_ep_dispatch_gemm_fwd(NVTETensor handle_mem, const NVTETensor topk_idx,
   TensorWrapper signal(scratch.signal,
                        std::vector<size_t>{static_cast<size_t>(scratch.signal_capacity)},
                        DType::kInt32);
-  const ep::EpSignal dispatch_signal{signal.data(), ctx.signal_unit_tokens()};
+  const ep::EpSignal dispatch_signal{signal.data(), ctx.alignment()};
   NVTECommWindow no_window{};
   if (device_layout) {
     // Flags, scheduler state and unset layout entries, before the dispatch that sets them. The
@@ -798,7 +799,7 @@ void nvte_ep_combine_gemm_fwd(NVTETensor handle_mem, const NVTETensor gemm_in,
                               const NVTEEpLayerConfig* layer_cfg, cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_combine_gemm_fwd);
   using namespace transformer_engine;
-  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::combine_fwd_num_sms);
+  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::combine_fwd_num_sms);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
 
@@ -881,7 +882,7 @@ void nvte_ep_combine_gemm_bwd(
   using namespace transformer_engine;
   NVTE_CHECK(activation == NVTE_Activation_Type::SWIGLU,
              "nvte_ep_combine_gemm_bwd supports only the SwiGLU activation");
-  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::dispatch_bwd_num_sms);
+  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::dispatch_bwd_num_sms);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
 
@@ -930,7 +931,7 @@ void nvte_ep_combine_gemm_bwd(
   NVTE_CHECK(!mxfp8 || weight_grad == nullptr || requant,
              "the MXFP8 weight gradient needs the columnwise grad_expert_out");
   // The BF16 weight gradient takes the dispatch flags.
-  const size_t wgrad_signal_tokens = mxfp8 ? 0 : ctx.signal_unit_tokens();
+  const size_t wgrad_signal_tokens = mxfp8 ? 0 : ctx.alignment();
   const std::optional<Wgrad> wgrad =
       make_wgrad(ctx, grad_expert_out, wgrad_input, weight_grad, accumulate_weight_grad, rows,
                  num_experts, scaling_mode, wgrad_signal_tokens);
@@ -953,7 +954,7 @@ void nvte_ep_combine_gemm_bwd(
   scratch_spec.dprob_slots_bytes =
       config.deterministic ? rows * dprob_slots_per_row * sizeof(float) : 0;
   GemmScratch scratch = claim_scratch(ws_base, ws_bytes, layout.total_bytes, scratch_spec);
-  scratch.init_tile_flags(layout, rows / ctx.signal_unit_tokens());
+  scratch.init_tile_flags(layout, rows / ctx.alignment());
   if (wgrad) {
     scratch.init_wgrad_counter(wgrad->layout);
   }
@@ -975,7 +976,7 @@ void nvte_ep_combine_gemm_bwd(
   TensorWrapper signal(scratch.signal,
                        std::vector<size_t>{static_cast<size_t>(scratch.signal_capacity)},
                        DType::kInt32);
-  const ep::EpSignal dispatch_signal{signal.data(), ctx.signal_unit_tokens()};
+  const ep::EpSignal dispatch_signal{signal.data(), ctx.alignment()};
   NVTECommWindow no_window{};
   ctx.backend.combine_bwd(handle_mem, grad_result, grad_result_win, grad_expert_out, no_window,
                           &dispatch_signal, ctx.layer_cfg, stream);
@@ -1064,7 +1065,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
                                cudaStream_t stream) {
   NVTE_API_CALL(nvte_ep_dispatch_gemm_bwd);
   using namespace transformer_engine;
-  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpSmConfig::combine_bwd_num_sms);
+  const EpGemmContext ctx = make_context(layer_cfg, &NVTEEpGroupConfig::combine_bwd_num_sms);
   checkCuDriverContext(stream);
   const auto [ws_base, ws_bytes] = workspace_span(workspace);
 
@@ -1108,7 +1109,7 @@ void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm
   // A plain GEMM publishes nothing: the chunk flags of a signaled dispatch backward are all ready.
   const bool unsignaled = dispatch_bwd_unsignaled(ctx, wgrad.has_value(), num_experts);
   const bool plain = dispatch_bwd_plain(ctx, wgrad.has_value());
-  const size_t chunk = combine_chunk(hidden, ctx.group.overlap_config.combine_chunk_hidden);
+  const size_t chunk = combine_chunk(hidden, ctx.group.combine_chunk_hidden);
   const size_t num_chunks = DIVUP(hidden, chunk);
   const size_t flag_words = plain && !unsignaled ? num_chunks : 0;
 

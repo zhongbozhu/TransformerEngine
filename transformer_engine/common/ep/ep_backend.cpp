@@ -232,19 +232,16 @@ void EPBackend::validate_config(const NVTEEpGroupConfig& config) {
              ") must be divisible by ep_size (", config.ep_size, ")");
   NVTE_CHECK(config.num_comm_sms >= 0, "num_comm_sms must be >= 0 (0 = auto), got ",
              config.num_comm_sms);
-  const NVTEEpSmConfig& sm_cfg = config.sm_config;
-  NVTE_CHECK(sm_cfg.dispatch_fwd_num_sms >= 0 && sm_cfg.combine_fwd_num_sms >= 0 &&
-                 sm_cfg.dispatch_bwd_num_sms >= 0 && sm_cfg.combine_bwd_num_sms >= 0,
+  NVTE_CHECK(config.dispatch_fwd_num_sms >= 0 && config.combine_fwd_num_sms >= 0 &&
+                 config.dispatch_bwd_num_sms >= 0 && config.combine_bwd_num_sms >= 0,
              "dispatch/combine fwd/bwd num_sms must be >= 0 (0 = inherit), got ",
-             sm_cfg.dispatch_fwd_num_sms, ", ", sm_cfg.combine_fwd_num_sms, ", ",
-             sm_cfg.dispatch_bwd_num_sms, ", ", sm_cfg.combine_bwd_num_sms);
-  const NVTEEpOverlapConfig& ov_cfg = config.overlap_config;
-  NVTE_CHECK(ov_cfg.combine_push_last_chunk_sms >= 0 && ov_cfg.combine_reduce_last_chunk_sms >= 0,
+             config.dispatch_fwd_num_sms, ", ", config.combine_fwd_num_sms, ", ",
+             config.dispatch_bwd_num_sms, ", ", config.combine_bwd_num_sms);
+  NVTE_CHECK(config.combine_push_last_chunk_sms >= 0 && config.combine_reduce_last_chunk_sms >= 0,
              "combine last-chunk SM counts must be >= 0 (0 = environment), got ",
-             ov_cfg.combine_push_last_chunk_sms, ", ", ov_cfg.combine_reduce_last_chunk_sms);
-  NVTE_CHECK(ov_cfg.dispatch_chunk_tokens >= 0 && ov_cfg.combine_chunk_hidden >= 0,
-             "overlap chunk sizes must be >= 0 (0 = auto), got ", ov_cfg.dispatch_chunk_tokens,
-             ", ", ov_cfg.combine_chunk_hidden);
+             config.combine_push_last_chunk_sms, ", ", config.combine_reduce_last_chunk_sms);
+  NVTE_CHECK(config.combine_chunk_hidden >= 0, "overlap chunk sizes must be >= 0 (0 = auto), got ",
+             config.combine_chunk_hidden);
 
   const int sm = cuda::sm_arch();
   NVTE_CHECK(sm >= 90, "NCCL EP requires SM_90+ (Hopper or later), but current device is SM_", sm);
@@ -401,19 +398,19 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   const auto inherit = [](int num_sms, int fallback) { return num_sms > 0 ? num_sms : fallback; };
   const int comm_sms = group_config.num_comm_sms > 0 ? group_config.num_comm_sms
                                                      : std::min(kDefaultCommSms, device_sms);
-  const int dispatch_fwd = inherit(group_config.sm_config.dispatch_fwd_num_sms, comm_sms);
-  const int combine_fwd = inherit(group_config.sm_config.combine_fwd_num_sms, comm_sms);
-  const int dispatch_bwd = inherit(group_config.sm_config.dispatch_bwd_num_sms, dispatch_fwd);
-  const int combine_bwd = inherit(group_config.sm_config.combine_bwd_num_sms, combine_fwd);
+  const int dispatch_fwd = inherit(group_config.dispatch_fwd_num_sms, comm_sms);
+  const int combine_fwd = inherit(group_config.combine_fwd_num_sms, comm_sms);
+  const int dispatch_bwd = inherit(group_config.dispatch_bwd_num_sms, dispatch_fwd);
+  const int combine_bwd = inherit(group_config.combine_bwd_num_sms, combine_fwd);
   NVTE_CHECK(comm_sms <= device_sms && dispatch_fwd <= device_sms && combine_fwd <= device_sms &&
                  dispatch_bwd <= device_sms && combine_bwd <= device_sms,
              "num_comm_sms and dispatch/combine fwd/bwd num_sms must be <= the device SM count (",
              device_sms, "), got num_comm_sms ", comm_sms, ", dispatch fwd/bwd ", dispatch_fwd, "/",
              dispatch_bwd, ", combine fwd/bwd ", combine_fwd, "/", combine_bwd);
-  group_config_.sm_config.dispatch_fwd_num_sms = dispatch_fwd;
-  group_config_.sm_config.combine_fwd_num_sms = combine_fwd;
-  group_config_.sm_config.dispatch_bwd_num_sms = dispatch_bwd;
-  group_config_.sm_config.combine_bwd_num_sms = combine_bwd;
+  group_config_.dispatch_fwd_num_sms = dispatch_fwd;
+  group_config_.combine_fwd_num_sms = combine_fwd;
+  group_config_.dispatch_bwd_num_sms = dispatch_bwd;
+  group_config_.combine_bwd_num_sms = combine_bwd;
   cfg.dispatch_num_sms = static_cast<unsigned int>(dispatch_fwd);
   cfg.combine_num_sms = static_cast<unsigned int>(combine_fwd);
   // NCCL EP's backward counts default to its forward ones; set them only where they differ.
@@ -461,9 +458,9 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     }
   };
   set_last_chunk_sms("NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS",
-                     group_config.overlap_config.combine_push_last_chunk_sms);
+                     group_config.combine_push_last_chunk_sms);
   set_last_chunk_sms("NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS",
-                     group_config.overlap_config.combine_reduce_last_chunk_sms);
+                     group_config.combine_reduce_last_chunk_sms);
 
   // NCCL EP reads its SM-count variables once, at group creation.
   sm_count_env_ = nullptr;

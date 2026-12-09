@@ -183,8 +183,6 @@ class EpOverlapConfig:
     """Tuning for the signaled ``te.ops`` MoE overlap ops; the plain EP ops ignore it. Use the same
     values on every rank.
 
-    - ``dispatch_chunk_tokens``: recv rows per dispatch flag. 0 takes the EP alignment; only the
-      alignment is allowed for now.
     - ``combine_chunk_hidden``: hidden columns per combine flag. 0 takes one push tile (<= 1024),
       else a multiple of 256 within the hidden dimension.
     - ``combine_push_last_chunk_sms``: SMs that push the combine's last chunk; the combine splits
@@ -193,7 +191,6 @@ class EpOverlapConfig:
       ``NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS``.
     """
 
-    dispatch_chunk_tokens: int = 0
     combine_chunk_hidden: int = 0
     combine_push_last_chunk_sms: int = 64
     combine_reduce_last_chunk_sms: int = 0
@@ -244,8 +241,7 @@ def ep_bootstrap(
     override these counts, and ``FusedMoE`` rejects them.
 
     ``overlap_config`` (an ``EpOverlapConfig``) tunes the signaled ``te.ops`` MoE overlap ops: the
-    last-chunk push and reduce SMs and the dispatch and combine signaling chunk sizes. The plain EP
-    ops ignore it.
+    last-chunk push and reduce SMs and the combine signaling chunk size. The plain EP ops ignore it.
     """
     global _BOOTSTRAPPED, _ATEXIT_REGISTERED, _EP_GROUP, _EAGER, _BOOTSTRAP_SETTINGS
     eager = recv_capacity_per_rank is None
@@ -303,7 +299,6 @@ def ep_bootstrap(
             int(sm_config.combine_bwd_num_sms),
         ),
         (
-            int(overlap_config.dispatch_chunk_tokens),
             int(overlap_config.combine_chunk_hidden),
             int(overlap_config.combine_push_last_chunk_sms),
             int(overlap_config.combine_reduce_last_chunk_sms),

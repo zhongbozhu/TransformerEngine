@@ -240,9 +240,9 @@ TensorWrapper weight_operand(const py::object& weight, size_t num_experts, size_
     const std::vector<size_t> shape = {num_experts, numel / (num_experts * in_features),
                                        in_features};
     if (columnwise) {
-      t.set_columnwise_data(data.data_ptr, DType::kFloat8E4M3, shape);
+      t.set_columnwise_data(data.data_ptr, static_cast<DType>(data.dtype), shape);
     } else {
-      t.set_rowwise_data(data.data_ptr, DType::kFloat8E4M3, shape);
+      t.set_rowwise_data(data.data_ptr, static_cast<DType>(data.dtype), shape);
     }
   }
   return t;
@@ -365,7 +365,7 @@ void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t nu
                    int64_t max_tokens_per_rank, int64_t max_recv_tokens_per_rank,
                    int64_t hidden_dim, int64_t max_num_sms, pybind11::object max_token_dtype,
                    bool zero_copy, int64_t num_topk, bool drop_on_overflow,
-                   std::array<int64_t, 4> sm_config, std::array<int64_t, 4> overlap_config) {
+                   std::array<int64_t, 4> sm_config, std::array<int64_t, 3> overlap_config) {
   NVTE_CHECK(!group_name.empty(), "group_name must be non-empty (used for symm-mem lookup)");
   NVTE_CHECK(comm_ptr != 0, "comm_ptr must be non-null (torch NCCL host comm pointer)");
   NVTE_CHECK(!g_ep_initialized, "ep_initialize called twice without ep_finalize");
@@ -386,10 +386,13 @@ void ep_initialize(uintptr_t comm_ptr, const std::string& group_name, int64_t nu
       .zero_copy = zero_copy ? 1 : 0,
       .num_topk = static_cast<int>(num_topk),
       .drop_on_overflow = drop_on_overflow ? 1 : 0,
-      .sm_config = {static_cast<int>(sm_config[0]), static_cast<int>(sm_config[1]),
-                    static_cast<int>(sm_config[2]), static_cast<int>(sm_config[3])},
-      .overlap_config = {static_cast<int>(overlap_config[0]), static_cast<int>(overlap_config[1]),
-                         static_cast<int>(overlap_config[2]), static_cast<int>(overlap_config[3])},
+      .dispatch_fwd_num_sms = static_cast<int>(sm_config[0]),
+      .combine_fwd_num_sms = static_cast<int>(sm_config[1]),
+      .dispatch_bwd_num_sms = static_cast<int>(sm_config[2]),
+      .combine_bwd_num_sms = static_cast<int>(sm_config[3]),
+      .combine_chunk_hidden = static_cast<int>(overlap_config[0]),
+      .combine_push_last_chunk_sms = static_cast<int>(overlap_config[1]),
+      .combine_reduce_last_chunk_sms = static_cast<int>(overlap_config[2]),
   };
   // Release the GIL only around the native init. It must stay held while pybind11 casts
   // the ``max_token_dtype`` object above and destroys the by-value ``pybind11::object``
@@ -1326,7 +1329,7 @@ void register_ep_bindings(pybind11::module_& m) {
         py::arg("max_num_sms") = 0, py::arg("max_token_dtype"), py::arg("zero_copy") = false,
         py::arg("num_topk") = 0, py::arg("drop_on_overflow") = false,
         py::arg("sm_config") = std::array<int64_t, 4>{},
-        py::arg("overlap_config") = std::array<int64_t, 4>{});
+        py::arg("overlap_config") = std::array<int64_t, 3>{});
   m.def("ep_finalize", &ep_finalize, "Tear down the EP backend. Idempotent.",
         py::call_guard<py::gil_scoped_release>());
   m.def("ep_get_zero_copy", &ep_get_zero_copy, "Return the current EP zero-copy toggle state.");
