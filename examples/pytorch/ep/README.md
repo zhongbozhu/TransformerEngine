@@ -36,7 +36,7 @@ contract = configure_dynamic_rows(
     ep_size=8,
     topk=8,
     num_local_experts=16,
-    row_bucket=256,
+    row_bucket=1024,  # Match FusedMoE's actual allocation bucket.
     token_alignment=256,
 )
 # Construct and use the matching eager EP configuration after selecting this policy.
@@ -48,6 +48,13 @@ padding, rounded up to `row_bucket`. It sizes scheduler flags and state only.
 It does **not** allocate fixed-capacity activations, pad all inputs to the bound,
 truncate receive tensors, or drop tokens. Runtime tensors and expert row ends
 continue to describe the actual padded receive layout.
+
+`row_bucket` must match the actual FusedMoE allocation bucket
+(`moe_overlap._EAGER_ROW_BUCKET`, currently 1024). Configuring the metadata bound
+does not change that allocation setting. An eager rank receiving no tokens
+still allocates one full bucket, so a smaller metadata bucket can produce an
+insufficient bound for small groups. A caller changing the allocation bucket
+must configure the matching metadata policy before the first workspace query.
 
 The policy is disabled by default and has the following constraints:
 
