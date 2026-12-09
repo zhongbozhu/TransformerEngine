@@ -46,16 +46,17 @@ using ep::kTileN;
 using ep::overlap_scaling_mode;
 using transformer_engine::check_mxfp8;
 using transformer_engine::check_vector;
+using transformer_engine::DIVUP_TO_MULTIPLE;
 using transformer_engine::DLTensorWrapper;
+using transformer_engine::is_aligned_ptr;
 using transformer_engine::is_mxfp8;
+using transformer_engine::MXFP8_SCALE_DIM;
 using transformer_engine::wrap_columnwise;
 using transformer_engine::wrap_raw;
 using transformer_engine::wrap_rowwise;
 using transformer_engine::wrap_scales;
 
-size_t align_up(size_t value) {
-  return (value + kWorkspaceAlign - 1) / kWorkspaceAlign * kWorkspaceAlign;
-}
+size_t align_up(size_t value) { return DIVUP_TO_MULTIPLE(value, kWorkspaceAlign); }
 
 // Hidden columns per combine flag: configured, else one NCCL EP push tile (1024 bfloat16 elements
 // or the row when shorter). The last chunk of a row is the shorter remainder.
@@ -355,8 +356,8 @@ std::pair<uint8_t*, size_t> workspace_span(const NVTETensor workspace) {
   void* const ptr = nvte_tensor_data(workspace);
   NVTE_CHECK(ptr != nullptr && nvte_tensor_type(workspace) == kNVTEByte,
              "the EP overlap workspace must be a non-null uint8 tensor");
-  NVTE_CHECK(reinterpret_cast<uintptr_t>(ptr) % kWorkspaceAlign == 0,
-             "the EP overlap workspace must be ", kWorkspaceAlign, "-byte aligned");
+  NVTE_CHECK(is_aligned_ptr(ptr, kWorkspaceAlign), "the EP overlap workspace must be ",
+             kWorkspaceAlign, "-byte aligned");
   return {static_cast<uint8_t*>(ptr), nvte_tensor_numel(workspace)};
 }
 
@@ -418,7 +419,7 @@ std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, NVTETensor grad, NVTET
   const NVTEShape shape = nvte_tensor_shape(weight_grad);
   NVTE_CHECK(shape.ndim == 3 && shape.data[0] == num_experts,
              "weight_grad must be [num_local_experts, m, n]");
-  NVTE_CHECK(reinterpret_cast<uintptr_t>(nvte_tensor_data(weight_grad)) % 16 == 0,
+  NVTE_CHECK(is_aligned_ptr(nvte_tensor_data(weight_grad), 16),
              "weight_grad must be 16-byte aligned");
   const size_t m = shape.data[1];
   const size_t n = shape.data[2];
@@ -440,8 +441,8 @@ std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, NVTETensor grad, NVTET
                  "the MXFP8 weight gradient needs columnwise ", name, " data and scales");
       NVTE_CHECK(data.shape.ndim == 2 && data.shape.data[0] == rows && data.shape.data[1] == cols,
                  "the columnwise MXFP8 ", name, " must be [", rows, ", ", cols, "]");
-      NVTE_CHECK(scale_count == rows * cols / 32, "the columnwise MXFP8 ", name, " needs ",
-                 rows * cols / 32, " scales, got ", scale_count);
+      NVTE_CHECK(scale_count == rows * cols / MXFP8_SCALE_DIM, "the columnwise MXFP8 ", name,
+                 " needs ", rows * cols / MXFP8_SCALE_DIM, " scales, got ", scale_count);
     };
     check_columnwise(grad, m, "gradient");
     check_columnwise(x, n, "wgrad_input");
@@ -520,7 +521,7 @@ void launch_requant(NVTETensor t, const GemmScratch& scratch, size_t rows, size_
   const NVTEBasicTensor col_data = nvte_get_tensor_param(t, kNVTEColumnwiseData);
   const NVTEBasicTensor col_sf = nvte_get_tensor_param(t, kNVTEColumnwiseScaleInv);
   const std::vector<size_t> shape{rows, cols};
-  const std::vector<size_t> scale_shape{rows * cols / 32};
+  const std::vector<size_t> scale_shape{rows * cols / MXFP8_SCALE_DIM};
   const std::vector<size_t> offset_shape{num_experts + 1};
   GroupedTensorWrapper input(num_experts, shape, NVTE_MXFP8_1D_SCALING);
   input.set_rowwise_data(row_data.data_ptr, static_cast<DType>(row_data.dtype), shape);
