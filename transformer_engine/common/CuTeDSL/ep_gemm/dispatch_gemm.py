@@ -159,8 +159,7 @@ def build_kernel(cfg: DispatchGemmConfig):
             # through registers with the opt-in shared memory.
             module = import_gemm_modules("moe_blockscaled_grouped_gemm_glu_rubin")[0]
             kernel_class = module.BlockScaledMoEGroupedGemmGluKernel
-            # TODO(phuonguyen): smem_capacity / max_ab_stages / compact_sfa_rows are computed
-            # internally by cuDNN FE.
+            # smem_capacity / max_ab_stages / compact_sfa_rows are computed internally by cuDNN FE.
             return kernel_class(
                 generate_sfd=True,
                 discrete_col_sfd=False,
