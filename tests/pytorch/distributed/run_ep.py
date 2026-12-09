@@ -2314,6 +2314,193 @@ class TestMoeEpSequential(_EpTestCase):
                 else:
                     self._assert_moe_close(got, ref, in_norm=True, rtol=1 / 16)
 
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_cuda_graph_main_grad(self):
+        """Fixed-receive MXFP8 graph replays accumulate main_grad across microbatches, including
+        an FC1 with no weight gradient and routes that leave experts and whole ranks empty.
+        Numerical comparisons check ordering; overlap itself needs a separate profile.
+        """
+        from transformer_engine.pytorch.ops.fuser import OperationFuser
+
+        self._require_moe_overlap()
+        self._require_mxfp8_shapes()
+        if self.cfg.ep_size < 4:
+            self.skipTest("Changing the two hot ranks needs at least four EP ranks")
+        recipe = MXFP8BlockScaling()
+        config = self._overlap_config(recipe)
+        if torch.cuda.get_device_capability() == (10, 7) and config.recv_capacity_per_rank == 256:
+            self.skipTest("SM 10.7 MXFP8 main_grad weight gradients need more than 256 rows")
+        device = self.cfg.device
+        initial_grad = 0.125
+        microbatches = 2
+
+        def calls(replay):
+            values = []
+            for mb in range(microbatches):
+                gen = torch.Generator(device=device).manual_seed(
+                    41000 + self.cfg.rank * 1000 + replay * 100 + mb
+                )
+                x = (
+                    torch.randn((TOKENS_PER_RANK, HIDDEN_DIM), device=device, generator=gen) * 0.25
+                ).bfloat16()
+                if replay == 0:
+                    ids = (
+                        torch.arange(TOKENS_PER_RANK * TOP_K, device=device).reshape(
+                            TOKENS_PER_RANK, TOP_K
+                        )
+                        + self.cfg.rank * TOKENS_PER_RANK * TOP_K
+                        + mb * TOP_K
+                    )
+                    ids = ids % self.cfg.num_experts
+                else:
+                    # One expert on each of two hot ranks; change experts between microbatches.
+                    first_rank = 0 if replay == 1 else 2
+                    ids = torch.tensor(
+                        [
+                            first_rank * NUM_LOCAL_EXPERTS + mb % NUM_LOCAL_EXPERTS,
+                            (first_rank + 1) * NUM_LOCAL_EXPERTS + mb % NUM_LOCAL_EXPERTS,
+                        ],
+                        device=device,
+                    ).repeat(TOKENS_PER_RANK, 1)
+                probs = (
+                    torch.softmax(
+                        torch.randn((TOKENS_PER_RANK, TOP_K), device=device, generator=gen),
+                        -1,
+                    )
+                    .bfloat16()
+                    .float()
+                )
+                dy = torch.randn(x.shape, device=device, generator=gen).bfloat16()
+                values.append((x, ids, probs, dy))
+            return values
+
+        for main_dtype, frozen_fc1 in itertools.product(
+            (torch.bfloat16, torch.float32), (False, True)
+        ):
+            with self.subTest(main_grad=main_dtype, frozen_fc1=frozen_fc1):
+                with te.quantized_model_init(enabled=True, recipe=recipe):
+                    ops, ref_ops = (
+                        self._moe_ops(
+                            config,
+                            self._make_buffer_from_config(config),
+                            accumulate_into_main_grad=True,
+                            ffn=HIDDEN_DIM // 2,
+                        )
+                        for _ in range(2)
+                    )
+                for weights in (ops, ref_ops):
+                    self._scale_weights(weights)
+                    weights[1].weight.requires_grad_(not frozen_fc1)
+                model, ref_model = (te_ops.Sequential(*weights) for weights in (ops, ref_ops))
+                params, ref_params = list(model.parameters()), list(ref_model.parameters())
+                for p in (*params, *ref_params):
+                    p.main_grad = torch.full(p.shape, initial_grad, dtype=main_dtype, device=device)
+                    p.overwrite_main_grad = False
+                    p.grad_added_to_main_grad = False
+                original_grads = [(p.main_grad, p.main_grad.data_ptr()) for p in params]
+                static = [
+                    (
+                        x.clone().requires_grad_(),
+                        ids.clone(),
+                        probs.clone().requires_grad_(),
+                        dy.clone(),
+                    )
+                    for x, ids, probs, dy in calls(0)
+                ]
+                outputs = [None] * microbatches
+
+                def step():
+                    for p in params:
+                        p.main_grad.fill_(initial_grad)
+                    for mb, (x, ids, probs, dy) in enumerate(static):
+                        x.grad = None
+                        probs.grad = None
+                        with te.autocast(enabled=True, recipe=recipe):
+                            outputs[mb] = model(x, ids, probs, ids)
+                            outputs[mb].backward(dy)
+
+                graph = self._capture(step)
+                self._assert_fusion(model, True)
+                try:
+                    for replay in range(3):
+                        replay_calls = calls(replay)
+                        with torch.no_grad():
+                            for dst, src in zip(static, replay_calls):
+                                for tensor, value in zip(dst, src):
+                                    tensor.copy_(value)
+                        graph.replay()
+                        torch.cuda.synchronize()
+                        got = [
+                            (y.detach().clone(), x.grad.clone(), probs.grad.clone())
+                            for y, (x, _, probs, _) in zip(outputs, static)
+                        ]
+                        got_grads = [p.main_grad.clone() for p in params]
+                        for p in ref_params:
+                            p.main_grad.fill_(initial_grad)
+                        # The fused GroupedMLP shares FC1/FC2's weight_requires_grad flag.
+                        # Basic operations independently honor a frozen FC1 in the reference.
+                        unfused_reference = (
+                            mock.patch.multiple(
+                                OperationFuser,
+                                forward_backward_fusion_functions=[],
+                                forward_fusion_functions=[],
+                                backward_fusion_functions=[],
+                            )
+                            if frozen_fc1
+                            else nullcontext()
+                        )
+                        with self._moe_fusion(False), unfused_reference, te.autocast(
+                            enabled=True, recipe=recipe
+                        ):
+                            ref = [self._moe_call(ref_model, *call) for call in replay_calls]
+                        torch.cuda.synchronize()
+                        self._assert_fusion(ref_model, False)
+                        self._assert_moe_close(got, ref, in_norm=True, rtol=1 / 16)
+                        active_ranks = (
+                            range(self.cfg.ep_size)
+                            if replay == 0
+                            else ((0, 1) if replay == 1 else (2, 3))
+                        )
+                        for index, (p, p_ref, grad, original) in enumerate(
+                            zip(params, ref_params, got_grads, original_grads)
+                        ):
+                            # Subtract the sentinel so it cannot mask a missing weight gradient.
+                            _assert_close_in_norm(
+                                grad.float() - initial_grad,
+                                p_ref.main_grad.float() - initial_grad,
+                                rtol=1 / 16,
+                            )
+                            if frozen_fc1 and index == 0:
+                                self.assertTrue(
+                                    torch.equal(grad, torch.full_like(grad, initial_grad))
+                                )
+                                self.assertTrue(torch.equal(p_ref.main_grad, grad))
+                            else:
+                                self.assertTrue(p.grad_added_to_main_grad)
+                                self.assertEqual(
+                                    bool(torch.count_nonzero(grad.float() - initial_grad)),
+                                    self.cfg.rank in active_ranks,
+                                )
+                            self.assertIsNone(p.grad)
+                            self.assertIs(p.main_grad, original[0])
+                            self.assertEqual(p.main_grad.data_ptr(), original[1])
+                        counts = ops[0].buffer.tokens_per_expert
+                        self.assertTrue(torch.equal(counts, ref_ops[0].buffer.tokens_per_expert))
+                        self.assertEqual(
+                            int(ops[0].buffer.total_recv_tokens.item()),
+                            int(ref_ops[0].buffer.total_recv_tokens.item()),
+                        )
+                        self.assertLess(
+                            int(ops[0].buffer.total_recv_tokens.item()),
+                            config.recv_capacity_per_rank,
+                        )
+                        if replay:
+                            self.assertTrue(bool((counts == 0).any()))
+                finally:
+                    graph.reset()
+                    torch.cuda.synchronize()
+
     @_eager_test_include
     @_mxfp8_align_test
     @_overlap_test
