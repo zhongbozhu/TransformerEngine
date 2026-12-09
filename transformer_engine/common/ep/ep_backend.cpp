@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -449,11 +450,16 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   });
 
   // NCCL EP reads the last-chunk SM counts of the signaled combine from the environment at group
-  // creation, and splits the combine only when the push count is set.
-  const auto set_last_chunk_sms = [device_sms](const char* name, int sms) {
+  // creation, and splits the combine only when the push count is set. Set them only around
+  // create_group and restore the caller's environment afterward, so the override neither clobbers a
+  // user-set value past this call nor outlives shutdown.
+  std::vector<std::pair<const char*, std::optional<std::string>>> saved_env;
+  const auto set_last_chunk_sms = [&](const char* name, int sms) {
     if (sms > 0) {
       NVTE_CHECK(sms <= device_sms, name, " must be <= the device SM count (", device_sms,
                  "), got ", sms);
+      const char* prev = std::getenv(name);
+      saved_env.emplace_back(name, prev ? std::optional<std::string>(prev) : std::nullopt);
       setenv(name, std::to_string(sms).c_str(), /*overwrite=*/1);
     }
   };
@@ -472,7 +478,16 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
     }
   }
 
-  NVTE_CHECK_NCCL(nccl_ep::create_group(&ep_group_, ep_comm, &cfg));
+  const ncclResult_t group_rc = nccl_ep::create_group(&ep_group_, ep_comm, &cfg);
+  // Restore the caller's last-chunk SM environment now that NCCL EP has read it.
+  for (const auto& [name, prev] : saved_env) {
+    if (prev.has_value()) {
+      setenv(name, prev->c_str(), /*overwrite=*/1);
+    } else {
+      unsetenv(name);
+    }
+  }
+  NVTE_CHECK_NCCL(group_rc);
 
   ep_comm_ = ep_comm;
 

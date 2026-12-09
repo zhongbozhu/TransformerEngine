@@ -318,6 +318,16 @@ class _EpTestCase(unittest.TestCase):
                 raise
             _EpTestCase.bootstrap_skip = "NCCL EP has no backward SM budgets"
             raise unittest.SkipTest(_EpTestCase.bootstrap_skip) from err
+        # An overlap pass must actually run the fused ops; if the environment cannot, fail loudly
+        # here rather than let every fused test skip and the pass pass with no coverage.
+        if OVERLAP:
+            from transformer_engine.pytorch.ops.fused import moe_overlap
+
+            if not moe_overlap.FusedMoE.is_supported():
+                raise RuntimeError(
+                    "the overlap pass requires FusedMoE support (SM 10.0, 10.3 or 10.7,"
+                    " NVTE_MOE_OVERLAP=1 and nvidia-cudnn-frontend 1.35.0 or newer)"
+                )
 
     def setUp(self):
         # alignment=256 MXFP8 tests run only in the dedicated MXFP8 pass; everything else skips
@@ -1966,8 +1976,7 @@ class TestMoeEpSequential(_EpTestCase):
         )
 
     def _assert_fusion(self, model, fused):
-        """Check that ``model`` ran FusedMoE exactly when ``fused``. When it did, tell the
-        launcher: an overlap pass needs a minimum number of such tests on every rank."""
+        """Check that ``model`` ran FusedMoE exactly when ``fused``."""
         from transformer_engine.pytorch.ops.fused import moe_overlap
 
         ran = any(
@@ -1976,8 +1985,6 @@ class TestMoeEpSequential(_EpTestCase):
             for op, _ in getattr(group, "_forward_ops", [])
         )
         self.assertEqual(ran, fused)
-        if fused:
-            print(f"OVERLAP_EXECUTED test={self._testMethodName} rank={self.cfg.rank}", flush=True)
 
     def _moe_calls(self, num_calls):
         """(tokens, topk_idx, topk_weights, grad_output) of calls that each route differently."""
