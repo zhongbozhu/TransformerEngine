@@ -142,11 +142,17 @@ void check_rows(const EpGemmContext& ctx, size_t rows, const char* name) {
              ctx.group.max_recv_tokens_per_rank);
 }
 
-// Whether the forward dispatch counts the routing and writes the expert layout itself: as NCCL EP's
-// dispatch_pull_count_capable, outside eager mode with at most 65536 / 32 local experts, and only
-// without drops, which make the dispatch report the pre-drop row total.
+// Whether the forward dispatch builds its maps from the routing counts: as NCCL EP's
+// dispatch_pull_count_capable, with at most 65536 / 32 local experts, and here only without drops.
+bool dispatch_builds_maps(const EpGemmContext& ctx, size_t num_local_experts) {
+  return !ctx.group.drop_on_overflow && num_local_experts <= 65536 / 32;
+}
+
+// Whether the forward dispatch counts the routing and writes the expert layout itself: where it
+// builds its maps, outside eager mode, and without drops, which make the dispatch report the
+// pre-drop row total.
 bool dispatch_writes_layout(const EpGemmContext& ctx, size_t num_local_experts) {
-  return !ctx.eager && !ctx.group.drop_on_overflow && num_local_experts <= 65536 / 32;
+  return !ctx.eager && dispatch_builds_maps(ctx, num_local_experts);
 }
 
 // The forward combine_gemm GEMM of [rows, k] inputs and n output columns.
@@ -197,12 +203,12 @@ bool dispatch_bwd_plain(const EpGemmContext& ctx, bool with_wgrad) {
   return with_wgrad && ctx.num_clusters > 0;
 }
 
-// Where the forward dispatch writes the layout, a dispatch backward behind the weight gradient's
-// base is unsignaled: NCCL EP then launches its push as the programmatic dependent of that base,
-// which lets it in only once the GEMM completes. Peers must agree on the choice, so every rank of
-// the group computes the weight gradient or none does.
+// Where the forward dispatch builds its maps, eager mode included, a dispatch backward behind the
+// weight gradient's base is unsignaled: NCCL EP then launches its push as the programmatic
+// dependent of that base, which lets it in only once the GEMM completes. Peers must agree on the
+// choice, so every rank of the group computes the weight gradient or none does.
 bool dispatch_bwd_unsignaled(const EpGemmContext& ctx, bool with_wgrad, size_t num_experts) {
-  return dispatch_bwd_plain(ctx, with_wgrad) && dispatch_writes_layout(ctx, num_experts);
+  return dispatch_bwd_plain(ctx, with_wgrad) && dispatch_builds_maps(ctx, num_experts);
 }
 
 // The backward dispatch_gemm GEMM of [rows, k] inputs and hidden output columns; plain, it runs
