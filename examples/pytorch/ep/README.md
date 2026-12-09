@@ -16,6 +16,14 @@ Run commands below from the Transformer Engine repository root with the selected
 build installed. Verify which `transformer_engine` package and native library
 the process imports before interpreting results.
 
+The EP workspace CUDA source participates in the common library's per-source
+architecture selection. Registering it after that selection would omit the
+configured GPU targets because the target disables CMake's automatic CUDA
+architecture flags. A build could then succeed but fail during workspace
+initialization when the driver cannot JIT the compiler's default PTX. The source
+is now registered before architecture flags are assigned; EP-disabled builds
+continue to exclude it.
+
 ## Eager MXFP8 kernels with variable receive rows
 
 In eager MoE, routing changes the number of received rows on each rank. Compiling
