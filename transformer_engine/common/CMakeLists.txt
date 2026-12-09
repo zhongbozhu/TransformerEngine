@@ -374,6 +374,12 @@ list(APPEND transformer_engine_cuda_arch_specific_sources
      transpose/quantize_transpose_square_blockwise.cu
      transpose/quantize_transpose_vector_blockwise_fp4.cu)
 
+# The EP CUDA sources take the per-source architecture flags set below.
+option(NVTE_WITH_NCCL_EP "Build and package the runtime-loaded NCCL EP library" ON)
+if(NVTE_WITH_NCCL_EP)
+  list(APPEND transformer_engine_cuda_sources ep/ep_overlap_workspace.cu)
+endif()
+
 # Compiling the files with the worst compilation time first to hopefully overlap
 # better with the faster-compiling cpp files
 list(APPEND transformer_engine_SOURCES ${transformer_engine_cuda_arch_specific_sources}
@@ -567,7 +573,6 @@ endif()
 # Set -DNVTE_WITH_NCCL_EP=OFF (or NVTE_WITH_NCCL_EP=0 in setup.py) to
 # skip NCCL EP entirely - useful on older images whose system NCCL is below
 # the 2.30.4 EP minimum.
-option(NVTE_WITH_NCCL_EP "Build and package the runtime-loaded NCCL EP library" ON)
 if(NVTE_WITH_NCCL_EP)
 # SM>=90 and NCCL>=2.30.4 are gated at runtime in EPBackend::initialize.
 # -- NCCL EP headers --------------------------------------------------------
@@ -614,7 +619,6 @@ target_sources(transformer_engine PRIVATE
     ep/ep_backend.cpp
     ep/ep_api.cpp
     ep/ep_gemm_api.cpp
-    ep/ep_overlap_workspace.cu
     ep/nccl_ep_provider.cpp)
 target_compile_definitions(transformer_engine PRIVATE NVTE_WITH_NCCL_EP)
 
