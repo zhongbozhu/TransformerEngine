@@ -154,8 +154,6 @@ run_pass "fused_mxfp8" 0 0 0 1 1
 
 # Overlapped MoE ops (ep_gemm.h, te.ops FusedMoE): alignment 256, capacity and eager IO. Run only
 # when the overlap is available (NVTE_MOE_OVERLAP=1, cuDNN frontend 1.35.0 and SM 10.x).
-# TODO(phuonguyen): once CI ships the cuDNN FE grouped GEMM kernels, set NVTE_MOE_OVERLAP=1 here
-# so the overlap passes run in CI instead of self-skipping.
 PROBE_ERR=$(mktemp)
 OVERLAP_AVAILABLE=$(python3 -c \
   "import transformer_engine.pytorch.ep as ep; print(int(ep._moe_overlap_available()))" 2>"${PROBE_ERR}")
