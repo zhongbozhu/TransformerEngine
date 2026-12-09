@@ -15,7 +15,6 @@
 
 #include <algorithm>
 #include <climits>
-#include <cstdlib>
 #include <optional>
 #include <string>
 #include <utility>
@@ -97,14 +96,10 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpSmConfi
   const NVTEEpGroupConfig& group = backend.group_config();
   NVTE_CHECK(group.num_comm_sms > 0, "the overlapped ops need an explicit num_comm_sms");
   NVTE_CHECK(!group.zero_copy, "the overlapped ops do not support zero-copy");
-  // These variables would change the NCCL EP SM counts but not the GEMMs' share.
-  for (const char* name : {"NCCL_EP_COMM_SMS", "NCCL_EP_DISPATCH_SMS", "NCCL_EP_COMBINE_SMS",
-                           "NCCL_EP_DISPATCH_BWD_SMS", "NCCL_EP_COMBINE_BWD_SMS"}) {
-    NVTE_CHECK(std::getenv(name) == nullptr,
-               "the overlapped ops split the SMs by the ep_bootstrap "
-               "counts; unset ",
-               name);
-  }
+  // An NCCL EP SM-count variable set at bootstrap changes its SM counts but not the GEMMs' share.
+  NVTE_CHECK(backend.sm_count_env() == nullptr,
+             "the overlapped ops split the SMs by the ep_bootstrap counts; unset ",
+             backend.sm_count_env(), " before ep_bootstrap");
   const int sm_count = transformer_engine::cuda::sm_count();
   const int comm_sms_count = group.sm_config.*comm_sms;
   NVTE_CHECK(sm_count - comm_sms_count >= static_cast<int>(kClusterSize), "fewer than ",

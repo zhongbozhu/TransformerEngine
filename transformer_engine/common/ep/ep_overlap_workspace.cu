@@ -93,6 +93,8 @@ void WorkspaceInit::fill_iota(void* words, int num_words) {
   fills[num_fills++] = {static_cast<int32_t*>(words), num_words, 0, true};
 }
 
+// TODO(phuonguyen): drop this launch once the workspace persists across calls and the GEMM and
+// NCCL EP kernels reset the words they use.
 void init_workspace(const WorkspaceInit& init, cudaStream_t stream) {
   // One block per kThreads words of the largest fill.
   int most_words = 1;

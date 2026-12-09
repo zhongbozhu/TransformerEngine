@@ -99,6 +99,11 @@ class EPBackend {
 
   const NVTEEpGroupConfig& group_config() const { return group_config_; }
 
+  // The first of NCCL_EP_COMM_SMS, NCCL_EP_DISPATCH_SMS, NCCL_EP_COMBINE_SMS,
+  // NCCL_EP_DISPATCH_BWD_SMS and NCCL_EP_COMBINE_BWD_SMS set at bootstrap, or null. The group
+  // applies it over the SM counts of group_config().
+  const char* sm_count_env() const { return sm_count_env_; }
+
   ~EPBackend();
 
  private:
@@ -121,6 +126,7 @@ class EPBackend {
   ncclEpGroup_t ep_group_{nullptr};
   ncclComm_t ep_comm_{nullptr};
   NVTEEpGroupConfig group_config_{};
+  const char* sm_count_env_{nullptr};
   std::atomic<bool> initialized_{false};
   std::mutex mutex_;
 

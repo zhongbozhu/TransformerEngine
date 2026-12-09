@@ -81,6 +81,8 @@ OVERLAP_CONFIG = None
 if os.environ.get("NVTE_EP_OVERLAP_CONFIG"):
     _hidden, _push, _reduce, _dispatch = map(int, os.environ["NVTE_EP_OVERLAP_CONFIG"].split(","))
     OVERLAP_CONFIG = EpOverlapConfig(_dispatch, _hidden, _push, _reduce)
+# NCCL EP SM-count variable set at ep_bootstrap, which the overlapped ops reject.
+DISPATCH_SMS_ENV = os.environ.get("NCCL_EP_DISPATCH_SMS")
 
 
 def _zero_copy_test_include(fn):
@@ -2148,6 +2150,33 @@ class TestMoeEpSequential(_EpTestCase):
         tokens, topk_idx, w, _ = self._moe_calls(1)[0]
         with self.assertRaisesRegex(RuntimeError, "dispatch_chunk_tokens"):
             self._moe_call(model, tokens, topk_idx, w, None)
+
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_rejects_sm_env(self):
+        """An NCCL EP SM-count variable set at ep_bootstrap is rejected when the overlapped op runs.
+        Runs in the pass that sets one."""
+        if DISPATCH_SMS_ENV is None:
+            self.skipTest("needs NCCL_EP_DISPATCH_SMS set at ep_bootstrap")
+        self._require_moe_overlap()
+        config = self._overlap_config()
+        model = te_ops.Sequential(*self._moe_ops(config, self._make_buffer_from_config(config)))
+        tokens, topk_idx, w, _ = self._moe_calls(1)[0]
+        with self.assertRaisesRegex(RuntimeError, "unset NCCL_EP_DISPATCH_SMS before ep_bootstrap"):
+            self._moe_call(model, tokens, topk_idx, w, None)
+
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_ignores_sm_env_after_bootstrap(self):
+        """An NCCL EP SM-count variable set after ep_bootstrap, which NCCL EP does not read, leaves
+        the overlapped op running and matching the unfused ops."""
+        if DISPATCH_SMS_ENV is not None:
+            self.skipTest("NCCL_EP_DISPATCH_SMS is set at ep_bootstrap")
+        os.environ["NCCL_EP_DISPATCH_SMS"] = "1"
+        try:
+            self._check_moe_overlap_op(None)
+        finally:
+            os.environ.pop("NCCL_EP_DISPATCH_SMS", None)
 
     @_mxfp8_align_test
     @_overlap_test

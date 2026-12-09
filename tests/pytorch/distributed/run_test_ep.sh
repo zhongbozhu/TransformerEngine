@@ -185,6 +185,9 @@ else
   # A dispatch chunk other than the alignment is rejected; only that test runs, with no fused op.
   NVTE_EP_OVERLAP_CONFIG=0,0,0,128 NVTE_EP_TEST_FILTER=test_moe_overlap_rejects_dispatch_chunk \
     run_pass "overlap_dispatch_chunk" 0 0 0 1 0 1 0
+  # An NCCL EP SM-count variable set at bootstrap is rejected; only that test runs, with no fused op.
+  NCCL_EP_DISPATCH_SMS=16 NVTE_EP_TEST_FILTER=test_moe_overlap_rejects_sm_env \
+    run_pass "overlap_sm_env" 0 0 0 1 0 1 0
 fi
 
 finish

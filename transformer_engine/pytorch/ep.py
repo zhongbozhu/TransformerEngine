@@ -237,8 +237,8 @@ def ep_bootstrap(
     ``sm_config`` (an ``EpSmConfig``) sets the SMs of the NCCL EP kernels of the dispatch and
     combine of the layer forward and backward, overlapped or not. ``FusedMoE`` runs the GEMMs on
     the remaining SMs. A backward budget other than the forward one needs NCCL EP with backward SM
-    budgets. ``NCCL_EP_COMM_SMS`` and NCCL EP's per-call SM variables override these counts, and
-    ``FusedMoE`` rejects them.
+    budgets. ``NCCL_EP_COMM_SMS`` and NCCL EP's per-call SM variables set at ``ep_bootstrap``
+    override these counts, and ``FusedMoE`` rejects them.
 
     ``overlap_config`` (an ``EpOverlapConfig``) tunes the signaled ``te.ops`` MoE overlap ops: the
     last-chunk push and reduce SMs and the dispatch and combine signaling chunk sizes. The plain EP

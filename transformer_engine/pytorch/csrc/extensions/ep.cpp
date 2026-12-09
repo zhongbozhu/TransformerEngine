@@ -21,6 +21,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -60,6 +62,11 @@ bool g_ep_initialized = false;
 
 // Zero-copy toggle captured at ep_initialize; atomic as dispatch/combine release the GIL.
 std::atomic<bool> g_zero_copy_enabled{false};
+
+// nvte_ep_overlap_workspace_size of the bootstrapped group, by its sizing arguments and every
+// layer config field; cleared by ep_finalize.
+std::map<std::array<int64_t, 11>, size_t> g_overlap_workspace_bytes;
+std::mutex g_overlap_workspace_mutex;
 
 // No window: the backend uses a staged copy.
 constexpr NVTECommWindow kNoWindow = {nullptr, 0};
@@ -402,6 +409,8 @@ void ep_finalize() {
   g_ep_initialized = false;
   g_ep_group_name.clear();
   g_zero_copy_enabled.store(false, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(g_overlap_workspace_mutex);
+  g_overlap_workspace_bytes.clear();
 }
 
 namespace {
@@ -911,12 +920,36 @@ void ep_combine_bwd(at::Tensor handle_mem, at::Tensor grad, at::Tensor grad_expe
 at::Tensor overlap_workspace(int64_t hidden_dim, int64_t ffn_dim, int64_t num_local_experts,
                              int64_t rows, bool with_weight_grad, bool mxfp8,
                              const NVTEEpLayerConfig& layer_cfg, const at::Tensor& like) {
+  static_assert(sizeof(NVTEEpLayerConfig) == 40, "key every NVTEEpLayerConfig field");
+  const std::array<int64_t, 11> key{
+      hidden_dim,
+      ffn_dim,
+      num_local_experts,
+      rows,
+      with_weight_grad,
+      mxfp8,
+      layer_cfg.top_k,
+      static_cast<int64_t>(layer_cfg.dispatch_output_per_expert_alignment),
+      layer_cfg.topk_idx_dtype,
+      layer_cfg.allow_nondeterministic,
+      layer_cfg.glu_gate_then_up};
   size_t bytes = 0;
   {
-    // The sizing queries the CuTeDSL layouts through Python, which takes the GIL itself.
-    py::gil_scoped_release release;
-    bytes = nvte_ep_overlap_workspace_size(hidden_dim, ffn_dim, num_local_experts, rows,
-                                           with_weight_grad, mxfp8, &layer_cfg);
+    std::lock_guard<std::mutex> lock(g_overlap_workspace_mutex);
+    const auto it = g_overlap_workspace_bytes.find(key);
+    if (it != g_overlap_workspace_bytes.end()) {
+      bytes = it->second;
+    }
+  }
+  if (bytes == 0) {
+    {
+      // The sizing queries the CuTeDSL layouts through Python, which takes the GIL itself.
+      py::gil_scoped_release release;
+      bytes = nvte_ep_overlap_workspace_size(hidden_dim, ffn_dim, num_local_experts, rows,
+                                             with_weight_grad, mxfp8, &layer_cfg);
+    }
+    std::lock_guard<std::mutex> lock(g_overlap_workspace_mutex);
+    g_overlap_workspace_bytes.emplace(key, bytes);
   }
   return at::empty({static_cast<int64_t>(bytes)}, like.options().dtype(at::kByte));
 }

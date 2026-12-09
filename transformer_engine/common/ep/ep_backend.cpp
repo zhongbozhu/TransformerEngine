@@ -465,6 +465,16 @@ void EPBackend::init(ncclComm_t ep_comm, NVTEEpGroupConfig group_config) {
   set_last_chunk_sms("NCCL_EP_HT_COMBINE_REDUCE_LAST_CHUNK_SMS",
                      group_config.overlap_config.combine_reduce_last_chunk_sms);
 
+  // NCCL EP reads its SM-count variables once, at group creation.
+  sm_count_env_ = nullptr;
+  for (const char* name : {"NCCL_EP_COMM_SMS", "NCCL_EP_DISPATCH_SMS", "NCCL_EP_COMBINE_SMS",
+                           "NCCL_EP_DISPATCH_BWD_SMS", "NCCL_EP_COMBINE_BWD_SMS"}) {
+    if (std::getenv(name) != nullptr) {
+      sm_count_env_ = name;
+      break;
+    }
+  }
+
   NVTE_CHECK_NCCL(nccl_ep::create_group(&ep_group_, ep_comm, &cfg));
 
   ep_comm_ = ep_comm;
