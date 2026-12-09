@@ -226,7 +226,9 @@ def test_combine_gemm_matches_reference(backward, mxfp8):
     assert torch.count_nonzero(d[used:]) == 0
 
 
-def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class=None):
+def _run_wgrad(
+    rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class=None, wait_primary=False
+):
     """Launch the weight gradient over padded slabs and return (grad, x, init, weight_grad) with
     MXFP8 operands at unit scales in float32. ``weight_grad[e] = grad[e]^T @ x[e]``, written or
     added to ``init``. With ``kernel_class``, the configuration must build that kernel."""
@@ -234,10 +236,13 @@ def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class
     m, experts = 256, len(rows_per_expert)
     rows = sum(rows_per_expert) + TILE  # spare tile: the capacity exceeds the rows in use
     routed = sum(rows_per_expert)
-    args = (rows, m, n, experts, 8, fp32_out, accumulate, False, 0, mxfp8, TILE, routed)
+    args = (rows, m, n, experts, 8, fp32_out, accumulate, wait_primary, 0, mxfp8, TILE, routed)
     if kernel_class is not None:
         assert isinstance(wgrad_gemm.build_kernel(wgrad_gemm._config(*args)), kernel_class)
-    name = f"test_ep_wgrad_{rows}_{n}_{int(mxfp8)}_{int(fp32_out)}_{int(accumulate)}"
+    name = (
+        f"test_ep_wgrad_{rows}_{n}_{int(mxfp8)}_{int(fp32_out)}_{int(accumulate)}"
+        f"_{int(wait_primary)}"
+    )
     assert wgrad_gemm.get_ep_wgrad_function(name, *args)
     launch = tvm_ffi.get_global_func(name)
 
@@ -287,10 +292,13 @@ def _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate, n=512, kernel_class
         (True, True, True, ROWS_SHORT),  # MXFP8, FP32 accumulated
     ],
 )
+@pytest.mark.parametrize("wait_primary", [False, True])
 @requires_kernels
-def test_wgrad_gemm_matches_reference(mxfp8, fp32_out, accumulate, rows_per_expert):
+def test_wgrad_gemm_matches_reference(mxfp8, fp32_out, accumulate, rows_per_expert, wait_primary):
     """Grouped weight gradient matches a float32 reference; empty experts keep their input."""
-    grad, x, base, weight_grad = _run_wgrad(rows_per_expert, mxfp8, fp32_out, accumulate)
+    grad, x, base, weight_grad = _run_wgrad(
+        rows_per_expert, mxfp8, fp32_out, accumulate, wait_primary=wait_primary
+    )
     ref = base.clone()
     start = 0
     for e, count in enumerate(rows_per_expert):
@@ -318,6 +326,20 @@ def test_wgrad_gemm_reuse_matches_reference():
         start += count
     err = (weight_grad - ref).abs() / ref.abs().clamp_min(1e-6)
     assert err.max() <= 2.0**-8
+
+
+@pytest.mark.parametrize("fp32_out", [False, True])
+@pytest.mark.parametrize("wait_primary", [False, True])
+@requires_kernels
+def test_bf16_wgrad_pdl_options(fp32_out, wait_primary):
+    """A BF16 weight gradient that waits for the kernel before it is a plain launch that lets the
+    kernel behind it start at entry; otherwise it is a programmatic dependent."""
+    cfg = wgrad_gemm._config(
+        2 * TILE, 256, 512, 2, 8, fp32_out, False, wait_primary, 0, False, TILE, 2 * TILE
+    )
+    kernel = wgrad_gemm.build_kernel(cfg)
+    assert kernel.use_pdl != wait_primary
+    assert kernel.launch_pdl_dependents_at_entry == wait_primary
 
 
 @requires_kernels

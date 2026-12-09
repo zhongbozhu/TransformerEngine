@@ -467,8 +467,9 @@ std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, NVTETensor grad, NVTET
 
 // One weight-gradient launch on num_clusters clusters (none: no launch), a programmatic dependent
 // of the kernel before it; launches sharing the call's workspace split the tiles.
-// wait_primary_at_start: no load before that kernel completes. signal_unit_tokens (BF16): wait on
-// the dispatch flags of that many rows each instead.
+// wait_primary_at_start: no load before that kernel completes; a BF16 one is a plain launch that
+// starts once that kernel completes. signal_unit_tokens (BF16): wait on the dispatch flags of that
+// many rows each instead.
 void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_clusters,
                   bool wait_primary_at_start, size_t signal_unit_tokens, cudaStream_t stream) {
   if (num_clusters <= 0) {

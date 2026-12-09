@@ -14,8 +14,9 @@ Operands:
   stream.
 
 Schedule: each launch is a persistent grid that claims output tiles from an atomic counter in
-``workspace``, so launches sharing one workspace split the tiles across SMs. It is a programmatic
-dependent of the kernel before it and lets the kernel behind it start early.
+``workspace``, so launches sharing one workspace split the tiles across SMs. It lets the kernel
+behind it start early and is a programmatic dependent of the kernel before it, except a BF16
+launch that waits for that kernel, which starts once it completes.
 """
 
 import functools
@@ -145,10 +146,12 @@ def build_kernel(cfg: WgradConfig):
     BF16 one runs the 256 x 512 kernel where ``cfg.wide`` says.
 
     A launch with ``wait_primary_at_start`` waits for the kernel before it, then lets the kernel
-    behind it start. Another launch follows one that did and reads nothing the kernel before it
-    writes: the global-descriptor kernels let the kernel behind them start at entry and wait at
-    exit; the others, which launch a helper kernel first, wait at start. A BF16 launch that waits
-    on the dispatch flags instead starts beside the kernel before it and waits for it at exit."""
+    behind it start; a BF16 one is not a programmatic dependent, so it starts once the kernel
+    before it completes and lets the kernel behind it start at entry. Another launch follows one
+    that did and reads nothing the kernel before it writes: the global-descriptor kernels let the
+    kernel behind them start at entry and wait at exit; the others, which launch a helper kernel
+    first, wait at start. A BF16 launch that waits on the dispatch flags instead starts beside the
+    kernel before it and waits for it at exit."""
     common = {
         "acc_dtype": cutlass.Float32,
         "use_2cta_instrs": True,
@@ -182,7 +185,7 @@ def build_kernel(cfg: WgradConfig):
         return wide_bf16_wgrad_kernel()(
             expert_cnt=cfg.num_experts,
             atomic_counter_claim=True,
-            use_pdl=True,
+            use_pdl=not cfg.wait_primary_at_start,
             launch_pdl_dependents_at_entry=cfg.wait_primary_at_start,
         )
     module, moe_utils = import_gemm_modules("moe_grouped_gemm_wgrad")
@@ -190,6 +193,7 @@ def build_kernel(cfg: WgradConfig):
         common["pdl_mode"] = "trigger_then_wait_at_exit"
         common["streaming_signal_rows"] = cfg.signal_unit_tokens
     else:
+        common["use_pdl"] = not cfg.wait_primary_at_start
         common["launch_pdl_dependents_at_entry"] = cfg.wait_primary_at_start
     return module.MoEGroupedGemmWgradBF16Kernel(
         weight_mode=moe_utils.MoEWeightMode.DENSE,
