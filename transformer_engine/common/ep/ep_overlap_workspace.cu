@@ -57,7 +57,9 @@ __global__ void init_workspace_kernel(WorkspaceInit init) {
   }
 }
 
-__global__ void reduce_dprob_slots_kernel(const float* slots, float* dprob, int rows, int n_slots) {
+__global__ void compute_deterministic_grad_topk_weights_kernel(const float* slots,
+                                                               float* grad_topk_weights, int rows,
+                                                               int n_slots) {
   const int row = blockIdx.x * blockDim.x + threadIdx.x;
   if (row >= rows) {
     return;
@@ -67,7 +69,7 @@ __global__ void reduce_dprob_slots_kernel(const float* slots, float* dprob, int 
   for (int i = 0; i < n_slots; ++i) {
     sum += row_slots[i];
   }
-  dprob[row] = sum;
+  grad_topk_weights[row] = sum;
 }
 
 }  // namespace
@@ -108,14 +110,15 @@ void init_workspace(const WorkspaceInit& init, cudaStream_t stream) {
 
 // Fixed-order sum of each row's per-ffn-column-cluster partial routing-weight gradients, so the
 // result is bitwise reproducible. The nondeterministic mode adds atomically and skips this kernel.
-void reduce_dprob_slots(const float* slots, float* dprob, int rows, int n_slots,
-                        cudaStream_t stream) {
+void compute_deterministic_grad_topk_weights(const float* slots, float* grad_topk_weights, int rows,
+                                             int n_slots, cudaStream_t stream) {
   if (rows == 0) {
     return;
   }
   constexpr int kBlock = 256;
-  reduce_dprob_slots_kernel<<<(rows + kBlock - 1) / kBlock, kBlock, 0, stream>>>(slots, dprob, rows,
-                                                                                 n_slots);
+  compute_deterministic_grad_topk_weights_kernel<<<(rows + kBlock - 1) / kBlock, kBlock, 0,
+                                                   stream>>>(slots, grad_topk_weights, rows,
+                                                             n_slots);
   NVTE_CHECK_CUDA(cudaGetLastError());
 }
 

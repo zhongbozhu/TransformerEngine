@@ -56,10 +56,10 @@ struct WorkspaceInit {
 // One launch performing every fill and the expert layout writes of init.
 void init_workspace(const WorkspaceInit& init, cudaStream_t stream);
 
-// dprob[row] = the sum of slots[row, 0 .. n_slots) in ascending order, for rows rows: the fixed
-// order reduction of a deterministic routing-weight gradient.
-void reduce_dprob_slots(const float* slots, float* dprob, int rows, int n_slots,
-                        cudaStream_t stream);
+// grad_topk_weights[row] = the sum of slots[row, 0 .. n_slots) in ascending order, for rows rows:
+// the fixed order reduction of a deterministic routing-weight gradient.
+void compute_deterministic_grad_topk_weights(const float* slots, float* grad_topk_weights, int rows,
+                                             int n_slots, cudaStream_t stream);
 
 }  // namespace ep
 }  // namespace transformer_engine

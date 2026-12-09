@@ -988,11 +988,11 @@ void nvte_ep_combine_gemm_bwd(
                    ? wrap_raw(scratch.dprob_slots, kNVTEFloat32, rows * dprob_slots_per_row)
                    : wrap_rowwise(grad_recv_topk_weights, false);
   // Sums the slots once the GEMM and its tail complete: stream order, after everything launched.
-  const auto reduce_dprob = [&] {
+  const auto compute_grad_topk_weights = [&] {
     if (config.deterministic) {
-      ep::reduce_dprob_slots(scratch.dprob_slots,
-                             static_cast<float*>(nvte_tensor_data(grad_recv_topk_weights)),
-                             static_cast<int>(rows), static_cast<int>(dprob_slots_per_row), stream);
+      ep::compute_deterministic_grad_topk_weights(
+          scratch.dprob_slots, static_cast<float*>(nvte_tensor_data(grad_recv_topk_weights)),
+          static_cast<int>(rows), static_cast<int>(dprob_slots_per_row), stream);
     }
   };
   auto row_ends = wrap_row_ends(scratch);
@@ -1041,7 +1041,7 @@ void nvte_ep_combine_gemm_bwd(
       launch_wgrad(*wgrad, scratch, base_clusters, true, 0, stream);
       launch_wgrad(*wgrad, scratch, ctx.all_clusters - base_clusters, false, 0, stream);
     }
-    reduce_dprob();
+    compute_grad_topk_weights();
     return;
   }
   auto b = wrap_rowwise(weight, false);
@@ -1051,7 +1051,7 @@ void nvte_ep_combine_gemm_bwd(
   if (wgrad) {
     launch_wgrad(*wgrad, scratch, ctx.all_clusters, true, wgrad_signal_tokens, stream);
   }
-  reduce_dprob();
+  compute_grad_topk_weights();
 }
 
 void nvte_ep_dispatch_gemm_bwd(NVTETensor handle_mem, const NVTETensor grad_gemm_out,
