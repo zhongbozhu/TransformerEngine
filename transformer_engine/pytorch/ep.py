@@ -343,7 +343,7 @@ def get_ep_drop_on_overflow() -> Optional[bool]:
 
 def _moe_overlap_enabled() -> bool:
     """Whether ``NVTE_MOE_OVERLAP`` asks for the overlapped MoE GEMMs."""
-    return os.environ.get("NVTE_MOE_OVERLAP", "0") != "0"
+    return os.environ.get("NVTE_MOE_OVERLAP", "0") == "1"
 
 
 def _moe_overlap_available() -> bool:
@@ -1271,20 +1271,14 @@ def _buffers(storage: MXFP8TensorStorage) -> tuple[torch.Tensor, torch.Tensor]:
 def quantize_for_ep(
     input_: torch.Tensor | QuantizedTensorStorage,
     quantizer: Optional["Quantizer"],
-    out: Optional[MXFP8TensorStorage] = None,
 ) -> tuple[MXFP8TensorStorage, torch.Tensor]:
-    """Quantize an EP input with a supported quantizer.
-
-    ``out`` is a rowwise storage on the input's device that holds at least the input's rows. When
-    given, the returned storage and the compact scales it returns are views of its buffers, so
-    they alias ``out``.
-    """
+    """Quantize an EP input with a supported quantizer."""
     from .tensor.mxfp8_tensor import MXFP8Quantizer
 
     if quantizer is None:
         raise ValueError("EP quantization requires a quantizer.")
     if isinstance(quantizer, MXFP8Quantizer):
-        return _quantize_mxfp8(input_, quantizer, out)
+        return _quantize_mxfp8(input_, quantizer)
     raise NotImplementedError(
         "EP dispatch/combine quantization currently supports only MXFP8; "
         f"got {type(quantizer).__name__}."
@@ -1294,19 +1288,12 @@ def quantize_for_ep(
 def _quantize_mxfp8(
     input_: torch.Tensor | QuantizedTensorStorage,
     quantizer: "MXFP8Quantizer",
-    out: Optional[MXFP8TensorStorage] = None,
 ) -> tuple[MXFP8TensorStorage, torch.Tensor]:
     """Return E4M3 MXFP8 storage and compact rowwise scales for EP."""
     from .constants import MXFP8_BLOCK_SCALING_SIZE
 
     if quantizer.dtype != DType.kFloat8E4M3:
         raise NotImplementedError("EP supports only E4M3 MXFP8 data.")
-    if out is not None:
-        input_device = (
-            input_._rowwise_data.device if isinstance(input_, MXFP8TensorStorage) else input_.device
-        )
-        if out._rowwise_data.device != input_device:
-            raise ValueError(f"EP output buffers must be on the input's device {input_device}.")
     if isinstance(input_, MXFP8TensorStorage):
         quantized = input_
     elif isinstance(input_, QuantizedTensorStorage):
@@ -1315,11 +1302,7 @@ def _quantize_mxfp8(
         if not quantizer.internal:
             quantizer = quantizer.copy()
             quantizer.internal = True
-        if out is None:
-            quantized = quantizer(input_)
-        else:
-            quantized = _mxfp8_storage(_buffers(out), input_.shape, quantizer, input_.dtype)
-            tex.quantize(input_, quantizer, quantized, None)
+        quantized = quantizer(input_)
 
     if quantized._fp8_dtype != DType.kFloat8E4M3:
         raise NotImplementedError("EP supports only E4M3 MXFP8 data.")
@@ -1346,12 +1329,6 @@ def _quantize_mxfp8(
     scale_inv = scale_inv[:t_flat, :scale_cols]
     if not scale_inv.is_contiguous():
         raise ValueError("EP requires compact contiguous MXFP8 scales.")
-    if out is not None and quantized is input_:
-        # An MXFP8 input is copied into out, so the result is there whatever the input.
-        quantized = _mxfp8_storage(_buffers(out), input_.shape, quantizer, fake_dtype=input_.dtype)
-        quantized._rowwise_data.copy_(data)
-        quantized._rowwise_scale_inv[:t_flat, :scale_cols].copy_(scale_inv)
-        scale_inv = quantized._rowwise_scale_inv[:t_flat, :scale_cols]
     return quantized, scale_inv
 
 
