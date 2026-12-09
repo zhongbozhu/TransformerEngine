@@ -2399,6 +2399,10 @@ class TestMoeEpSequential(_EpTestCase):
                 graph = self._capture(step)
                 try:
                     self._assert_fusion(model, True)
+                    # Run every replay and snapshot its results first; assert afterward. Both the
+                    # replayed graph and the unfused reference are collective, so an assertion that
+                    # raised mid-loop would desync the ranks and hang instead of failing.
+                    snapshots = []
                     for replay in range(3):
                         replay_calls = calls(replay)
                         with torch.no_grad():
@@ -2430,27 +2434,43 @@ class TestMoeEpSequential(_EpTestCase):
                         ):
                             ref = [self._moe_call(ref_model, *call) for call in replay_calls]
                         torch.cuda.synchronize()
-                        self._assert_fusion(ref_model, False)
-                        self._assert_moe_close(got, ref, in_norm=True, rtol=1 / 16)
+                        snapshots.append(
+                            {
+                                "replay": replay,
+                                "got": got,
+                                "ref": ref,
+                                "got_grads": got_grads,
+                                "ref_grads": [p.main_grad.clone() for p in ref_params],
+                                "counts": ops[0].buffer.tokens_per_expert.clone(),
+                                "ref_counts": ref_ops[0].buffer.tokens_per_expert.clone(),
+                                "total_recv": int(ops[0].buffer.total_recv_tokens.item()),
+                                "ref_total_recv": int(ref_ops[0].buffer.total_recv_tokens.item()),
+                            }
+                        )
+                    # The reference model's composition is the same on every rank and every replay.
+                    self._assert_fusion(ref_model, False)
+                    for snap in snapshots:
+                        replay = snap["replay"]
+                        self._assert_moe_close(snap["got"], snap["ref"], in_norm=True, rtol=1 / 16)
                         active_ranks = (
                             range(self.cfg.ep_size)
                             if replay == 0
                             else ((0, 1) if replay == 1 else (2, 3))
                         )
-                        for p, p_ref, grad, original in zip(
-                            params, ref_params, got_grads, original_grads
+                        for p, grad, ref_grad, original in zip(
+                            params, snap["got_grads"], snap["ref_grads"], original_grads
                         ):
                             # Subtract the sentinel so it cannot mask a missing weight gradient.
                             _assert_close_in_norm(
                                 grad.float() - initial_grad,
-                                p_ref.main_grad.float() - initial_grad,
+                                ref_grad.float() - initial_grad,
                                 rtol=1 / 16,
                             )
                             if frozen_fc1 and p is ops[1].weight:
                                 self.assertTrue(
                                     torch.equal(grad, torch.full_like(grad, initial_grad))
                                 )
-                                self.assertTrue(torch.equal(p_ref.main_grad, grad))
+                                self.assertTrue(torch.equal(ref_grad, grad))
                             else:
                                 self.assertTrue(p.grad_added_to_main_grad)
                                 self.assertEqual(
@@ -2460,16 +2480,10 @@ class TestMoeEpSequential(_EpTestCase):
                             self.assertIsNone(p.grad)
                             self.assertIs(p.main_grad, original[0])
                             self.assertEqual(p.main_grad.data_ptr(), original[1])
-                        counts = ops[0].buffer.tokens_per_expert
-                        self.assertTrue(torch.equal(counts, ref_ops[0].buffer.tokens_per_expert))
-                        self.assertEqual(
-                            int(ops[0].buffer.total_recv_tokens.item()),
-                            int(ref_ops[0].buffer.total_recv_tokens.item()),
-                        )
-                        self.assertLess(
-                            int(ops[0].buffer.total_recv_tokens.item()),
-                            config.recv_capacity_per_rank,
-                        )
+                        counts = snap["counts"]
+                        self.assertTrue(torch.equal(counts, snap["ref_counts"]))
+                        self.assertEqual(snap["total_recv"], snap["ref_total_recv"])
+                        self.assertLess(snap["total_recv"], config.recv_capacity_per_rank)
                         if replay:
                             self.assertTrue(bool((counts == 0).any()))
                 finally:
