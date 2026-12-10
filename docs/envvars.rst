@@ -166,6 +166,23 @@ General
                  routing-weight gradient in a fixed order; the weight gradients are not yet
                  reproducible bit for bit.
 
+.. envvar:: NVTE_EP_DYNAMIC_ROWS
+
+   :Type: ``int`` (0 or 1)
+   :Default: ``0``
+   :Description: Set to ``1`` before the first EP overlap operation to reuse compiled eager
+                 MXFP8 GEMMs across received row counts on SM 10.0. Tensor rows and columnwise
+                 scale strides remain runtime dimensions. Dispatch scheduler metadata uses a
+                 stable bound derived from the EP group's maximum send tokens, EP size, top-k,
+                 and expert padding, rounded to the default 1024-row eager allocation bucket.
+                 This does not pad activation tensors to that bound, change the allocation
+                 bucket, impose receive capacity, or drop tokens. The mode and metadata bound
+                 are part of the compiled-function and workspace-layout cache keys.
+                 Fixed-capacity operations (including CUDA graph capture), BF16, other GPU
+                 architectures, and caller buffers exceeding the bound retain static descriptors.
+                 The larger scheduler metadata allocation and reset can add overhead; compare
+                 steady-state performance separately from compilation time.
+
 .. envvar:: NVTE_GROUPED_TENSOR_HANDLE_POOL_SIZE_MB
 
    :Type: ``int`` (positive integer)

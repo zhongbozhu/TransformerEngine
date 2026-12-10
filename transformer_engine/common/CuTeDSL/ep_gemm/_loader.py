@@ -124,12 +124,43 @@ def fake_tensor(dtype, shape, order, align):
     )
 
 
+def validate_dynamic_rows(cfg):
+    """Restrict symbolic receive rows to the supported eager MXFP8 kernel family."""
+    if not cfg.dynamic_rows:
+        return
+    if not cfg.mxfp8 or cfg.capability != (10, 0):
+        raise ValueError("Dynamic EP rows require MXFP8 on SM 10.0")
+    if cfg.token_alignment != ROWS_PER_TILE or cfg.rows <= 0 or cfg.rows % ROWS_PER_TILE:
+        raise ValueError("Dynamic EP rows require a positive 256-row-aligned metadata bound")
+    if getattr(cfg, "device_layout", False) or getattr(cfg, "signal_unit_tokens", 0):
+        raise ValueError("Dynamic EP rows require host-prepared layouts and unsignaled wgrad")
+
+
+def fake_rows(cfg):
+    """Runtime tensor rows; cfg.rows remains the static scheduler metadata bound."""
+    from cutlass import cute  # pylint: disable=import-outside-toplevel
+
+    return cute.sym_int(divisibility=ROWS_PER_TILE) if cfg.dynamic_rows else cfg.rows
+
+
+def flat_row_extent(rows, elements_per_row):
+    """A flattened FFI operand needs an independent symbolic input dimension."""
+    from cutlass import cute  # pylint: disable=import-outside-toplevel
+
+    if isinstance(rows, int):
+        return rows * elements_per_row
+    return cute.sym_int(divisibility=ROWS_PER_TILE * elements_per_row)
+
+
 def rows_view(t, rows, cols):
     """Row-major [rows, cols] operand as the kernel's (rows, cols, 1) tensor."""
     from cutlass import cute  # pylint: disable=import-outside-toplevel
 
+    import cutlass  # pylint: disable=import-outside-toplevel
+
+    stride_rows = rows if isinstance(rows, int) else cutlass.Int64(rows)
     return cute.make_tensor(
-        t.iterator, cute.make_layout((rows, cols, 1), stride=(cols, 1, rows * cols))
+        t.iterator, cute.make_layout((rows, cols, 1), stride=(cols, 1, stride_rows * cols))
     )
 
 
@@ -166,8 +197,12 @@ def slots_view(slots, rows, n_slots):
     """[rows * n_slots] slots as the kernel's (rows, n_slots, 1) tensor."""
     from cutlass import cute  # pylint: disable=import-outside-toplevel
 
+    import cutlass  # pylint: disable=import-outside-toplevel
+
+    stride_rows = rows if isinstance(rows, int) else cutlass.Int64(rows)
     return cute.make_tensor(
-        slots.iterator, cute.make_layout((rows, n_slots, 1), stride=(n_slots, 1, rows * n_slots))
+        slots.iterator,
+        cute.make_layout((rows, n_slots, 1), stride=(n_slots, 1, stride_rows * n_slots)),
     )
 
 
@@ -182,7 +217,9 @@ def scale_fake(rows, cols):
     """Fake E8M0 scales of a [rows, cols] MXFP8 operand, compact or GEMM-swizzled."""
     import cutlass  # pylint: disable=import-outside-toplevel
 
-    return fake_tensor(cutlass.Float8E8M0FNU, (rows * cols // SF_VEC_SIZE,), (0,), 16)
+    return fake_tensor(
+        cutlass.Float8E8M0FNU, (flat_row_extent(rows, cols // SF_VEC_SIZE),), (0,), 16
+    )
 
 
 def blockscaled_kwargs(num_experts):

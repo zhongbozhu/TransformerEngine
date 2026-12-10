@@ -23,6 +23,7 @@
 #include "../cast/mxfp8/requantize_mxfp8_cutedsl.cuh"
 #include "../common.h"
 #include "../util/cuda_runtime.h"
+#include "../util/system.h"
 #include "../util/tensor_utils.h"
 #include "ep_backend.h"
 #include "ep_gemm_config.h"
@@ -121,6 +122,44 @@ EpGemmContext make_context(const NVTEEpLayerConfig* layer_cfg, int NVTEEpGroupCo
   return ctx;
 }
 
+// Select one compiled function across eager receive sizes. This bounds only scheduler metadata;
+// the caller's activation tensors, expert ends and per-call scratch retain their actual rows.
+// The 1024 rounding covers FusedMoE's default eager allocation bucket. Other callers may use
+// larger buffers: those fall back to static descriptors rather than imposing a new capacity limit.
+template <typename Config>
+Config dynamic_rows_config(const EpGemmContext& ctx, Config config, bool supported = true) {
+  static const bool enabled = transformer_engine::getenv<int>("NVTE_EP_DYNAMIC_ROWS", 0) == 1;
+  if (!enabled || !supported || !ctx.eager || !config.is_mxfp8() ||
+      transformer_engine::cuda::sm_arch() != 100 || config.rows == 0) {
+    return config;
+  }
+  constexpr size_t kEagerRowBucket = 1024;
+  constexpr size_t kMaxRows = INT_MAX;
+  const size_t ranks = static_cast<size_t>(ctx.group.ep_size);
+  const size_t tokens = static_cast<size_t>(ctx.group.max_tokens_per_rank);
+  const size_t topk = static_cast<size_t>(ctx.layer_cfg.top_k);
+  if (ranks == 0 || tokens == 0 || topk == 0 || tokens > kMaxRows / ranks ||
+      ranks * tokens > kMaxRows / topk || config.num_experts > kMaxRows / (ctx.alignment() - 1)) {
+    return config;
+  }
+  const size_t unpadded = ranks * tokens * topk;
+  const size_t padding = config.num_experts * (ctx.alignment() - 1);
+  if (padding > kMaxRows - (kEagerRowBucket - 1) ||
+      unpadded > kMaxRows - padding - (kEagerRowBucket - 1)) {
+    return config;
+  }
+  const size_t metadata_rows = DIVUP_TO_MULTIPLE(unpadded + padding, kEagerRowBucket);
+  // Leave room for the streaming scheduler's int32 claim sentinels and batch-opener scores.
+  const size_t n_tiles = DIVUP_TO_MULTIPLE(config.n, kTileN) / kTileN;
+  if (config.rows > metadata_rows || n_tiles == 0 ||
+      metadata_rows / kRowsPerTile > (kMaxRows / 2) / n_tiles) {
+    return config;
+  }
+  config.rows = metadata_rows;
+  config.dynamic_rows = true;
+  return config;
+}
+
 // A 2D tensor of the given shape.
 void check_2d(const NVTETensor t, size_t rows, size_t cols, const char* name) {
   const NVTEShape shape = nvte_tensor_shape(t);
@@ -154,17 +193,10 @@ bool dispatch_writes_layout(const EpGemmContext& ctx, size_t num_local_experts) 
 ep::EpCombineGemmConfig combine_fwd_config(const EpGemmContext& ctx, size_t rows, size_t k,
                                            size_t n, size_t num_experts,
                                            NVTEScalingMode scaling_mode) {
-  return ep::EpCombineGemmConfig{rows,
-                                 k,
-                                 n,
-                                 num_experts,
-                                 ctx.num_clusters,
-                                 combine_chunk(n, ctx.group.combine_chunk_hidden),
-                                 true,
-                                 false,
-                                 scaling_mode,
-                                 ctx.alignment(),
-                                 ctx.all_clusters};
+  return dynamic_rows_config(
+      ctx, ep::EpCombineGemmConfig{rows, k, n, num_experts, ctx.num_clusters,
+                                   combine_chunk(n, ctx.group.combine_chunk_hidden), true, false,
+                                   scaling_mode, ctx.alignment(), ctx.all_clusters});
 }
 
 // The forward dispatch_gemm GEMM of [rows, hidden] tokens and n output columns.
@@ -176,7 +208,7 @@ ep::EpDispatchGemmConfig dispatch_fwd_config(const EpGemmContext& ctx, size_t ro
       num_experts,  ctx.num_clusters, false,
       scaling_mode, ctx.alignment(),  dispatch_writes_layout(ctx, num_experts)};
   config.glu_gate_then_up = ctx.layer_cfg.glu_gate_then_up != 0;
-  return config;
+  return dynamic_rows_config(ctx, config);
 }
 
 // The backward combine_gemm GEMM: the data gradient of [rows, hidden] inputs and ffn output
@@ -188,7 +220,7 @@ ep::EpDispatchGemmConfig combine_bwd_config(const EpGemmContext& ctx, size_t row
       rows, hidden, ffn, num_experts, ctx.num_clusters, true, scaling_mode, ctx.alignment()};
   config.deterministic = ctx.layer_cfg.allow_nondeterministic == 0;
   config.glu_gate_then_up = ctx.layer_cfg.glu_gate_then_up != 0;
-  return config;
+  return dynamic_rows_config(ctx, config);
 }
 
 // When the dispatch backward starts behind the weight gradient's base, the GEMM publishes nothing
@@ -213,16 +245,10 @@ ep::EpCombineGemmConfig dispatch_bwd_config(const EpGemmContext& ctx, size_t row
                                             NVTEScalingMode scaling_mode, bool with_wgrad) {
   const bool plain = dispatch_bwd_plain(ctx, with_wgrad);
   const size_t chunk = combine_chunk(hidden, ctx.group.combine_chunk_hidden);
-  return ep::EpCombineGemmConfig{rows,
-                                 k,
-                                 hidden,
-                                 num_experts,
-                                 plain ? ctx.all_clusters : ctx.num_clusters,
-                                 plain ? 0 : chunk,
-                                 !plain,
-                                 true,
-                                 scaling_mode,
-                                 ctx.alignment()};
+  return dynamic_rows_config(
+      ctx, ep::EpCombineGemmConfig{rows, k, hidden, num_experts,
+                                   plain ? ctx.all_clusters : ctx.num_clusters, plain ? 0 : chunk,
+                                   !plain, true, scaling_mode, ctx.alignment()});
 }
 
 // Which optional slices the per-call scratch holds, and their sizes.
@@ -460,6 +486,7 @@ std::optional<Wgrad> make_wgrad(const EpGemmContext& ctx, NVTETensor grad, NVTET
               {rows, m, n, num_experts, 1, out_type == kNVTEFloat32, accumulate, false,
                signal_unit_tokens, scaling_mode, ctx.alignment(), routed_tokens},
               {}};
+  wgrad.config = dynamic_rows_config(ctx, wgrad.config, signal_unit_tokens == 0);
   const auto layout = wgrad.config.workspace_layout();
   NVTE_CHECK(layout.has_value(), "cannot query the weight-gradient workspace layout");
   wgrad.layout = *layout;
@@ -491,11 +518,12 @@ void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_cluste
   auto ws = wrap_raw(scratch.wgrad, kNVTEByte, layout.total_bytes);
   // The shared tile counter, zeroed by the caller and not reset by the kernel.
   auto counter = wrap_raw(scratch.wgrad + layout.counter, kNVTEInt32, 1);
+  const size_t rows = nvte_tensor_shape(wgrad.grad).data[0];
   if (config.is_mxfp8()) {
     auto grad = wrap_columnwise(wgrad.grad, true);
     auto x = wrap_columnwise(wgrad.x, true);
-    auto grad_scales = wrap_scales(wgrad.grad, true, config.rows, config.m);
-    auto x_scales = wrap_scales(wgrad.x, true, config.rows, config.n);
+    auto grad_scales = wrap_scales(wgrad.grad, true, rows, config.m);
+    auto x_scales = wrap_scales(wgrad.x, true, rows, config.n);
     gemm(&grad, &x, &grad_scales, &x_scales, &out, &row_ends, &ws, &counter,
          static_cast<void*>(stream));
     return;
@@ -503,7 +531,7 @@ void launch_wgrad(const Wgrad& wgrad, const GemmScratch& scratch, int num_cluste
   auto grad = wrap_rowwise(wgrad.grad, true);
   auto x = wrap_rowwise(wgrad.x, true);
   if (signal_unit_tokens > 0) {
-    auto signal = wrap_raw(scratch.signal, kNVTEInt32, config.rows / signal_unit_tokens);
+    auto signal = wrap_raw(scratch.signal, kNVTEInt32, rows / signal_unit_tokens);
     gemm(&grad, &x, &out, &row_ends, &ws, &counter, &signal, static_cast<void*>(stream));
     return;
   }
@@ -552,18 +580,11 @@ size_t wgrad_workspace_bytes(const EpGemmContext& ctx, size_t rows, size_t m, si
   for (const bool fp32_out : {false, true}) {
     for (const bool accumulate : {false, true}) {
       for (const size_t signal_unit_tokens : {size_t{0}, ctx.alignment()}) {
-        const ep::EpWgradConfig config{rows,
-                                       m,
-                                       n,
-                                       num_experts,
-                                       1,
-                                       fp32_out,
-                                       accumulate,
-                                       false,
-                                       signal_unit_tokens,
-                                       scaling_mode,
-                                       ctx.alignment(),
-                                       routed_tokens};
+        const auto config = dynamic_rows_config(
+            ctx,
+            ep::EpWgradConfig{rows, m, n, num_experts, 1, fp32_out, accumulate, false,
+                              signal_unit_tokens, scaling_mode, ctx.alignment(), routed_tokens},
+            signal_unit_tokens == 0);
         // A variant the device or scaling mode does not support (e.g. the SM 10.7 FP32 MXFP8 weight
         // gradient at or below 256 rows, or an MXFP8 launch that waits on flags) throws a TVM-FFI
         // error while building; skip it.

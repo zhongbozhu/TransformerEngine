@@ -37,6 +37,7 @@ from ._loader import (
     ROWS_PER_TILE,
     blockscaled_kwargs,
     compile_launch,
+    fake_rows,
     fake_tensor,
     fp8_fake,
     import_bf16_kernel,
@@ -46,6 +47,7 @@ from ._loader import (
     register_function,
     rows_view,
     scale_fake,
+    validate_dynamic_rows,
     tail_fakes,
     weight_view,
 )
@@ -68,6 +70,11 @@ class CombineGemmConfig:
     grid_clusters: int = 0  # clusters launched (0: num_clusters), extras stop after the first chunk
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
+    # rows is a scheduler metadata bound; tensor extents come from the launch operands.
+    dynamic_rows: bool = False
+
+    def __post_init__(self):
+        validate_dynamic_rows(self)
 
     @property
     def mxfp8(self) -> bool:
@@ -139,7 +146,7 @@ def workspace_layout(cfg: CombineGemmConfig):
 def _compile(cfg: CombineGemmConfig):
     """Compile the launch wrapper of ``cfg`` with TVM-FFI."""
     kernel = build_kernel(cfg)
-    rows, k, n, experts = cfg.rows, cfg.k, cfg.n, cfg.num_experts
+    rows, k, n, experts = fake_rows(cfg), cfg.k, cfg.n, cfg.num_experts
     num_clusters, backward = cfg.grid_clusters or cfg.num_clusters, cfg.backward
 
     @cute.jit
@@ -166,11 +173,12 @@ def _compile(cfg: CombineGemmConfig):
 def _compile_mxfp8(cfg: CombineGemmConfig):
     """Compile the MXFP8 launch wrapper of ``cfg`` with TVM-FFI."""
     kernel = build_kernel(cfg)
-    rows, k, n, experts = cfg.rows, cfg.k, cfg.n, cfg.num_experts
+    rows, k, n, experts = fake_rows(cfg), cfg.k, cfg.n, cfg.num_experts
     num_clusters, backward = cfg.grid_clusters or cfg.num_clusters, cfg.backward
 
     @cute.jit
     def launch(a, b, sfb, sfa, d, expert_row_ends, alpha, prob, workspace, stream):
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=backward)
         # The kernel builds a TMA atom for d_col but does not write it (no sfd), so alias it to d.
         d3 = rows_view(d, rows, n)
@@ -184,6 +192,7 @@ def _compile_mxfp8(cfg: CombineGemmConfig):
     @cute.jit
     def launch_rubin(a, b, sfb, sfa, d, expert_row_ends, alpha, prob, workspace, stream):
         # The SM 10.7 kernel takes c (not stored) ahead of d, and the bias ahead of prob.
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=backward)
         d3 = rows_view(d, rows, n)
         kernel(
@@ -205,34 +214,36 @@ def _compile_mxfp8(cfg: CombineGemmConfig):
 
 def _config(
     rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward, scaling_mode,
-    token_alignment, grid_clusters,
+    token_alignment, grid_clusters, dynamic_rows=False,
 ):  # fmt: skip
     """Build a CombineGemmConfig from the entry-point arguments."""
     return CombineGemmConfig(
         rows, k, n, num_experts, num_clusters, n_chunk, bool(dependents_at_entry), bool(backward),
-        int(scaling_mode), token_alignment, grid_clusters,
+        int(scaling_mode), token_alignment, grid_clusters, dynamic_rows=bool(dynamic_rows),
     )  # fmt: skip
 
 
 def get_ep_combine_gemm_workspace_layout(
     rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward,
     scaling_mode=DELAYED_TENSOR_SCALING, token_alignment=ROWS_PER_TILE, grid_clusters=0,
+    dynamic_rows=False,
 ):  # fmt: skip
     """[total bytes, signal offset, signal entries] of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward, scaling_mode,
-        token_alignment, grid_clusters,
+        token_alignment, grid_clusters, dynamic_rows,
     )))  # fmt: skip
 
 
 def get_ep_combine_gemm_function(
     fn_name, rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward,
     scaling_mode=DELAYED_TENSOR_SCALING, token_alignment=ROWS_PER_TILE, grid_clusters=0,
+    dynamic_rows=False,
 ) -> bool:  # fmt: skip
     """Compile and register the GEMM of this configuration as ``fn_name``; return whether it is."""
     cfg = _config(
         rows, k, n, num_experts, num_clusters, n_chunk, dependents_at_entry, backward, scaling_mode,
-        token_alignment, grid_clusters,
+        token_alignment, grid_clusters, dynamic_rows,
     )  # fmt: skip
     compile_fn = _compile_mxfp8 if cfg.mxfp8 else _compile
     return register_function(fn_name, lambda: compile_fn(cfg), "EP grouped GEMM combine")

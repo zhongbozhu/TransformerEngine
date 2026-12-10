@@ -197,6 +197,8 @@ struct EpDispatchGemmConfig {
   // The GLU gate and up are whole halves of the GEMM output instead of alternating 32-column
   // blocks.
   bool glu_gate_then_up = false;
+  // rows bounds scheduler metadata; launch operand shapes carry the actual receive rows.
+  bool dynamic_rows = false;
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -206,7 +208,7 @@ struct EpDispatchGemmConfig {
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            backward, static_cast<int64_t>(scaling_mode),
                            static_cast<int64_t>(token_alignment), device_layout, d_col, h,
-                           deterministic, glu_gate_then_up);
+                           deterministic, glu_gate_then_up, dynamic_rows);
   }
 
   std::string to_key() const { return config_key("ep_dispatch_gemm", args()); }
@@ -237,6 +239,7 @@ struct EpCombineGemmConfig {
   size_t token_alignment;        // rows per expert slab are a multiple of it
   // Clusters launched, 0: num_clusters. Those past num_clusters stop after the first chunk.
   int grid_clusters = 0;
+  bool dynamic_rows = false;  // launch operand shapes carry the actual receive rows
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -246,7 +249,7 @@ struct EpCombineGemmConfig {
                            static_cast<int64_t>(n), static_cast<int64_t>(num_experts), num_clusters,
                            static_cast<int64_t>(n_chunk), dependents_at_entry, backward,
                            static_cast<int64_t>(scaling_mode),
-                           static_cast<int64_t>(token_alignment), grid_clusters);
+                           static_cast<int64_t>(token_alignment), grid_clusters, dynamic_rows);
   }
 
   std::string to_key() const { return config_key("ep_combine_gemm", args()); }
@@ -279,6 +282,7 @@ struct EpWgradConfig {
   NVTEScalingMode scaling_mode;  // operand scaling: delayed for BF16, MXFP8 1D for MXFP8
   size_t token_alignment;        // rows per expert slab are a multiple of it
   size_t routed_tokens;          // rows a rank receives at capacity under uniform routing, unpadded
+  bool dynamic_rows = false;     // launch operand shapes carry the actual receive rows
 
   bool is_mxfp8() const { return scaling_mode == NVTE_MXFP8_1D_SCALING; }
 
@@ -289,7 +293,7 @@ struct EpWgradConfig {
         static_cast<int64_t>(num_experts), num_clusters, fp32_out, accumulate,
         wait_primary_at_start, static_cast<int64_t>(signal_unit_tokens),
         static_cast<int64_t>(scaling_mode), static_cast<int64_t>(token_alignment),
-        static_cast<int64_t>(routed_tokens));
+        static_cast<int64_t>(routed_tokens), dynamic_rows);
   }
 
   std::string to_key() const { return config_key("ep_wgrad", args()); }

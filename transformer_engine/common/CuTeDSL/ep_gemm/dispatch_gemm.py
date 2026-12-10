@@ -48,7 +48,9 @@ from ._loader import (
     ROWS_PER_TILE,
     blockscaled_kwargs,
     compile_launch,
+    fake_rows,
     fake_tensor,
+    flat_row_extent,
     fp8_fake,
     import_bf16_kernel,
     import_gemm_modules,
@@ -57,6 +59,7 @@ from ._loader import (
     register_function,
     rows_view,
     scale_fake,
+    validate_dynamic_rows,
     slots_view,
     tail_fakes,
     weight_view,
@@ -86,8 +89,11 @@ class DispatchGemmConfig:
     activation: str = "swiglu"
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
+    # rows is a scheduler metadata bound; tensor extents come from the launch operands.
+    dynamic_rows: bool = False
 
     def __post_init__(self):
+        validate_dynamic_rows(self)
         if self.activation not in _BACKWARD_ACTIVATIONS:
             raise NotImplementedError(
                 f"Activation {self.activation!r} is not supported by the dispatch grouped GEMMs;"
@@ -225,8 +231,9 @@ def workspace_layout(cfg: DispatchGemmConfig):
 def _prologue(cfg: DispatchGemmConfig):
     """Kernel, (rows, k, n, experts, num_clusters) and workspace tail fakes shared by a compiler."""
     kernel = build_kernel(cfg)
-    dims = (cfg.rows, cfg.k, cfg.n, cfg.num_experts, cfg.num_clusters)
-    tail = tail_fakes(cfg.rows, cfg.num_experts, workspace_layout(cfg)[0])
+    rows = fake_rows(cfg)
+    dims = (rows, cfg.k, cfg.n, cfg.num_experts, cfg.num_clusters)
+    tail = tail_fakes(rows, cfg.num_experts, workspace_layout(cfg)[0])
     return kernel, dims, tail
 
 
@@ -283,7 +290,7 @@ def _compile_backward(cfg: DispatchGemmConfig):
         fake_tensor(cutlass.BFloat16, (experts, k, n), (2, 1, 0), 16),
         fake_tensor(cutlass.BFloat16, (rows, 2 * n), (1, 0), 16),
         fake_tensor(cutlass.BFloat16, (rows, 2 * n), (1, 0), 16),
-        fake_tensor(cutlass.Float32, (rows * n_slots,), (0,), 16),
+        fake_tensor(cutlass.Float32, (flat_row_extent(rows, n_slots),), (0,), 16),
         *tail,
     )
 
@@ -295,6 +302,7 @@ def _compile_forward_mxfp8(cfg: DispatchGemmConfig):
 
     @cute.jit
     def launch(a, b, sfb, sfa, c, d, sfd, expert_row_ends, alpha, norm_const, workspace, stream):
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=False)
         kernel(
             rows_view(a, rows, k), weight, sfb, cutlass.Int32(0), cutlass.Int32(0),
@@ -336,6 +344,7 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
         a, b, sfb, sfa, c, d, d_col, sfd_row, sfd_col, h, sfh_col, dprob, expert_row_ends, alpha,
         prob, norm_const, workspace, stream,
     ):  # fmt: skip
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=True)
         dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
         kernel(
@@ -353,6 +362,7 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
         prob, norm_const, workspace, stream,
     ):  # fmt: skip
         # The SM 10.7 kernel takes the SwiGLU linear offset ahead of dbias.
+        rows = a.shape[0]
         weight = weight_view(b, n, k, experts, n_major=True)
         dprob_out = _dprob_view(cfg, dprob, rows, n_slots)
         kernel(
@@ -378,7 +388,7 @@ def _compile_backward_mxfp8(cfg: DispatchGemmConfig):
         scale_fake(rows, 2 * n) if cfg.d_col else None,
         fp8_fake((rows, n), (1, 0)) if cfg.h else None,
         scale_fake(rows, n) if cfg.h else None,
-        fake_tensor(cutlass.Float32, (rows * n_slots,), (0,), 16),
+        fake_tensor(cutlass.Float32, (flat_row_extent(rows, n_slots),), (0,), 16),
         row_ends,
         alpha,
         prob,
@@ -396,35 +406,36 @@ _COMPILERS = {
 
 
 def _config(rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment,
-            device_layout, d_col, h, deterministic, glu_gate_then_up):  # fmt: skip
+            device_layout, d_col, h, deterministic, glu_gate_then_up, dynamic_rows=False):  # fmt: skip
     """Build a DispatchGemmConfig from the entry-point arguments."""
     return DispatchGemmConfig(
         rows, k, n, num_experts, num_clusters, bool(backward), int(scaling_mode), token_alignment,
         bool(device_layout), bool(d_col), bool(h), bool(deterministic), bool(glu_gate_then_up),
+        dynamic_rows=bool(dynamic_rows),
     )  # fmt: skip
 
 
 def get_ep_dispatch_gemm_workspace_layout(
     rows, k, n, num_experts, num_clusters, backward, scaling_mode=DELAYED_TENSOR_SCALING,
     token_alignment=ROWS_PER_TILE, device_layout=False, d_col=True, h=True, deterministic=False,
-    glu_gate_then_up=False,
+    glu_gate_then_up=False, dynamic_rows=False,
 ):  # fmt: skip
     """[total bytes, counter, signal, state] byte offsets of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment, device_layout,
-        d_col, h, deterministic, glu_gate_then_up,
+        d_col, h, deterministic, glu_gate_then_up, dynamic_rows,
     )))  # fmt: skip
 
 
 def get_ep_dispatch_gemm_function(
     fn_name, rows, k, n, num_experts, num_clusters, backward, scaling_mode=DELAYED_TENSOR_SCALING,
     token_alignment=ROWS_PER_TILE, device_layout=False, d_col=True, h=True, deterministic=False,
-    glu_gate_then_up=False,
+    glu_gate_then_up=False, dynamic_rows=False,
 ) -> bool:  # fmt: skip
     """Compile and register the GEMM of this configuration as ``fn_name``; return whether it is."""
     cfg = _config(
         rows, k, n, num_experts, num_clusters, backward, scaling_mode, token_alignment, device_layout,
-        d_col, h, deterministic, glu_gate_then_up,
+        d_col, h, deterministic, glu_gate_then_up, dynamic_rows,
     )  # fmt: skip
     compile_fn = _COMPILERS[cfg.backward, cfg.mxfp8]
     return register_function(fn_name, lambda: compile_fn(cfg), "EP dispatch grouped GEMM")

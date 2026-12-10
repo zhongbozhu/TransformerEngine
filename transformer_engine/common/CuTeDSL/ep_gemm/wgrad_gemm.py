@@ -32,12 +32,14 @@ from ._loader import (
     CLUSTER_MN,
     MMA_TILER_MN,
     SF_VEC_SIZE,
+    fake_rows,
     fake_tensor,
     fp8_fake,
     import_gemm_modules,
     is_sm107,
     register_function,
     scale_fake,
+    validate_dynamic_rows,
     wide_bf16_wgrad_kernel,
 )
 
@@ -60,8 +62,11 @@ class WgradConfig:
     signal_unit_tokens: int = 0  # rows per dispatch flag the launch takes, 0: none
     # Kernels, workspace layouts and compiled functions are specific to the device architecture.
     capability: tuple = field(default_factory=device_compute_capability)
+    # rows is a scheduler metadata bound; tensor extents come from the launch operands.
+    dynamic_rows: bool = False
 
     def __post_init__(self):
+        validate_dynamic_rows(self)
         if self.mxfp8 and self.signal_unit_tokens:
             raise ValueError(
                 "An MXFP8 weight gradient takes no dispatch flags: it reads operands that the GEMM"
@@ -212,9 +217,16 @@ def workspace_layout(cfg: WgradConfig):
 def _compile(cfg: WgradConfig):
     """Compile the launch wrapper of ``cfg`` with TVM-FFI."""
     kernel = build_kernel(cfg)
-    rows, m, n, experts, num_clusters = cfg.rows, cfg.m, cfg.n, cfg.num_experts, cfg.num_clusters
+    rows, m, n, experts, num_clusters = (
+        fake_rows(cfg),
+        cfg.m,
+        cfg.n,
+        cfg.num_experts,
+        cfg.num_clusters,
+    )
 
     def views(grad, x, weight_grad):
+        rows = grad.shape[0]
         # grad^T as (m, rows), x as (rows, n), weight_grad as (experts, m, n).
         return (
             cute.make_tensor(grad.iterator, cute.make_layout((m, rows), stride=(1, m))),
@@ -234,13 +246,13 @@ def _compile(cfg: WgradConfig):
         fake_tensor(cutlass.Int32, (1,), (0,), 16),
     )
     if cfg.mxfp8:
-        k_scales = rows // SF_VEC_SIZE
 
         @cute.jit
         def launch_mxfp8(
             grad, x, grad_scales, x_scales, weight_grad, expert_row_ends, workspace, counter, stream
         ):
             a, b, out = views(grad, x, weight_grad)
+            k_scales = grad.shape[0] // SF_VEC_SIZE
             # Columnwise scales as (columns, rows / 32) over the per-expert swizzled atoms.
             sfa = cute.make_tensor(
                 grad_scales.iterator, cute.make_layout((m, k_scales), stride=(k_scales, 1))
@@ -294,35 +306,36 @@ def _compile(cfg: WgradConfig):
 
 def _config(
     rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-    signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
+    signal_unit_tokens, scaling_mode, token_alignment, routed_tokens, dynamic_rows=False,
 ):  # fmt: skip
     """Build a WgradConfig from the entry-point arguments. A launch with signal_unit_tokens takes
     the dispatch flags and waits on them per tile."""
     return WgradConfig(
         rows, m, n, num_experts, num_clusters, bool(fp32_out), bool(accumulate), int(scaling_mode),
         bool(wait_primary_at_start), token_alignment, routed_tokens, int(signal_unit_tokens),
+        dynamic_rows=bool(dynamic_rows),
     )  # fmt: skip
 
 
 def get_ep_wgrad_workspace_layout(
     rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-    signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
+    signal_unit_tokens, scaling_mode, token_alignment, routed_tokens, dynamic_rows=False,
 ):  # fmt: skip
     """[total bytes, counter offset] of the workspace of this configuration."""
     return list(workspace_layout(_config(
         rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-        signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
+        signal_unit_tokens, scaling_mode, token_alignment, routed_tokens, dynamic_rows,
     )))  # fmt: skip
 
 
 def get_ep_wgrad_function(
     fn_name, rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-    signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
+    signal_unit_tokens, scaling_mode, token_alignment, routed_tokens, dynamic_rows=False,
 ) -> bool:  # fmt: skip
     """Compile and register the weight gradient of this configuration as ``fn_name``; return
     whether it is."""
     cfg = _config(
         rows, m, n, num_experts, num_clusters, fp32_out, accumulate, wait_primary_at_start,
-        signal_unit_tokens, scaling_mode, token_alignment, routed_tokens,
+        signal_unit_tokens, scaling_mode, token_alignment, routed_tokens, dynamic_rows,
     )  # fmt: skip
     return register_function(fn_name, lambda: _compile(cfg), "EP weight-gradient grouped GEMM")

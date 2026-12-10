@@ -1819,6 +1819,131 @@ class TestMoeEpSequential(_EpTestCase):
             self._check_moe_overlap_op(recipe, recipe)
 
     @_eager_test_include
+    @_mxfp8_align_test
+    @_overlap_test
+    def test_moe_overlap_dynamic_rows(self):
+        """Native eager calls reuse the same kernels across M and retain real MXFP8 scales.
+
+        The ordinary TE ops provide an independent implementation. Power-of-two
+        routing weights avoid moving arbitrary probabilities across FP8 rounding.
+        Main-grad overwrite and accumulation use the original destination objects.
+        """
+        from contextlib import ExitStack
+        from transformer_engine.common.CuTeDSL.ep_gemm import (
+            dispatch_gemm,
+            combine_gemm,
+            wgrad_gemm,
+        )
+
+        if (
+            not EAGER
+            or os.environ.get("NVTE_EP_DYNAMIC_ROWS") != "1"
+            or torch.cuda.get_device_capability() != (10, 0)
+        ):
+            self.skipTest("Requires eager SM100 MXFP8 with NVTE_EP_DYNAMIC_ROWS=1")
+        if TOKENS_PER_RANK < 1024 or TOKENS_PER_RANK % 32:
+            self.skipTest("Use NVTE_EP_TOKENS_PER_RANK=1024 or larger for multiple receive buckets")
+        recipe = MXFP8BlockScaling()
+        config = self._overlap_config(recipe)
+        device = self.cfg.device
+        pairs = []
+        for _ in range(2):
+            with te.quantized_model_init(enabled=True, recipe=recipe):
+                buffer = self._make_buffer_from_config(config)
+                ops = self._moe_ops(
+                    config, buffer, accumulate_into_main_grad=True, ffn=256, glu_interleave_size=32
+                )
+            self._scale_weights(ops)
+            parameters = [ops[1].weight, ops[3].weight]
+            for p in parameters:
+                self.assertGreater(
+                    torch.unique(p.scale_inv.view(torch.uint8)).numel(),
+                    1,
+                    "The native FP8 weight scales must be nonuniform",
+                )
+                p.main_grad = torch.full(p.shape, 0.5, dtype=torch.bfloat16, device=device)
+                p.grad_added_to_main_grad = False
+            pairs.append((te_ops.Sequential(*ops), buffer, parameters))
+        originals = [(p.main_grad, p.main_grad.data_ptr()) for p in pairs[0][2]]
+        gen = torch.Generator(device=device).manual_seed(73 + self.cfg.rank)
+        calls = []
+        for rows, concentrated in (
+            (TOKENS_PER_RANK, False),
+            (32, False),
+            (TOKENS_PER_RANK, True),
+            (TOKENS_PER_RANK, False),
+        ):
+            x = torch.randn(rows, HIDDEN_DIM, device=device, generator=gen)
+            row_power = (torch.arange(rows, device=device) % 7 - 3).float()
+            col_power = (torch.arange(HIDDEN_DIM, device=device) % 9 - 4).float()
+            x = (x * torch.exp2(row_power[:, None] + col_power[None, :]) * 0.05).bfloat16()
+            first = 0 if concentrated else self.cfg.rank * NUM_LOCAL_EXPERTS
+            ids = (torch.arange(TOP_K, device=device) + first).expand(rows, TOP_K).contiguous()
+            weights = torch.full((rows, TOP_K), 1 / TOP_K, device=device)
+            dy = torch.randn(rows, HIDDEN_DIM, device=device, generator=gen).bfloat16()
+            calls.append((x, ids, weights, dy))
+        compilers = (
+            (dispatch_gemm, "_compile_forward_mxfp8"),
+            (dispatch_gemm, "_compile_backward_mxfp8"),
+            (combine_gemm, "_compile_mxfp8"),
+            (wgrad_gemm, "_compile"),
+        )
+        received = set()
+        with ExitStack() as stack:
+            spies = [
+                stack.enter_context(mock.patch.object(module, name, wraps=getattr(module, name)))
+                for module, name in compilers
+            ]
+            stack.enter_context(
+                mock.patch.dict(
+                    dispatch_gemm._COMPILERS, {(False, True): spies[0], (True, True): spies[1]}
+                )
+            )
+            expected_counts = None
+            # The first two calls warm the two legitimate output policies at one M.
+            # All later calls change input/routing M without adding a specialization.
+            for index, inputs in enumerate((calls[0], calls[0], *calls[1:])):
+                overwrite = index == 0
+                results = []
+                for fused, (model, buffer, parameters) in zip((True, False), pairs):
+                    for p in parameters:
+                        p.overwrite_main_grad = overwrite
+                        p.grad_added_to_main_grad = False
+                    with self._moe_fusion(fused), te.autocast(enabled=True, recipe=recipe):
+                        out = self._moe_call(model, *inputs)
+                    torch.cuda.synchronize()
+                    self._assert_fusion(model, fused)
+                    results.append(
+                        (
+                            out,
+                            [p.main_grad.clone() for p in parameters],
+                            buffer.tokens_per_expert.clone(),
+                        )
+                    )
+                    for p in parameters:
+                        self.assertIsNone(p.grad)
+                        self.assertTrue(p.grad_added_to_main_grad)
+                self._assert_moe_close(results[0][:2], results[1][:2], in_norm=True, rtol=1 / 32)
+                self.assertTrue(torch.equal(results[0][2], results[1][2]))
+                for p, (original, pointer) in zip(pairs[0][2], originals):
+                    self.assertIs(p.main_grad, original)
+                    self.assertEqual(p.main_grad.data_ptr(), pointer)
+                recv = int(pairs[0][1].total_recv_tokens.item())
+                received.add(max(1, (recv + 1023) // 1024) * 1024)
+                counts = tuple(
+                    sum(call.args[0].dynamic_rows for call in spy.call_args_list) for spy in spies
+                )
+                if index == 1:
+                    self.assertTrue(
+                        all(count > 0 for count in counts),
+                        "Run this test in a fresh process to observe dynamic compilation",
+                    )
+                    expected_counts = counts
+                elif index > 1:
+                    self.assertEqual(counts, expected_counts, "A new receive M compiled a kernel")
+        self.assertGreater(len(received), 1, "The native test did not cross a receive bucket")
+
+    @_eager_test_include
     @_overflow_test_include
     @_mxfp8_align_test
     @_overlap_test
