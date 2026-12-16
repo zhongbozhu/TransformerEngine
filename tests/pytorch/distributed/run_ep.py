@@ -2936,6 +2936,98 @@ class TestMoeEpSequential(_EpTestCase):
     # Autograd
 
 
+class TestExpertReplication(unittest.TestCase):
+    """Check placement and SUM semantics independently of the EP GEMMs."""
+
+    def test_expert_replication(self):
+        from transformer_engine.pytorch.eplb import ExpertReplication
+        from transformer_engine.pytorch.tensor.storage.mxfp8_tensor_storage import (
+            MXFP8TensorStorage,
+        )
+
+        world = dist.get_world_size()
+        rank = dist.get_rank()
+        if world < 2 or world % 2:
+            self.skipTest("Needs pairs of ranks")
+        width = world // 2
+        for col in range(width):
+            pair = dist.new_group([col, col + width], backend="nccl")
+            if rank % width == col:
+                group = pair
+        try:
+            # Three logical experts per owner, with a tie at positions 1 and 2.
+            heat = [1, 9, 9] * world
+            for overlap, bind in itertools.product((False, True), repeat=2):
+                plan = ExpertReplication(dist.group.WORLD, group, heat, 7, overlap=overlap)
+                weights = [
+                    torch.full((5, m, n), float("nan"), device="cuda", dtype=torch.bfloat16)
+                    for m, n in ((8, 2), (2, 4))
+                ]
+                grads = [torch.full_like(w, float("nan"), dtype=torch.float32) for w in weights]
+                if bind:
+                    plan.bind_storage(*weights, *grads)
+                owners = [w[:3] for w in weights]
+                targets = [g[:3] for g in grads]
+                for i, (w, grad) in enumerate(zip(owners, targets)):
+                    w.copy_(torch.arange(3, device="cuda")[:, None, None] + 3 * rank + 10 * i)
+                    grad.fill_(0.25)
+
+                ids = torch.tensor([[3 * rank + 1, 3 * rank]] * 7, device="cuda")
+                with self.assertRaisesRegex(ValueError, "int64"):
+                    plan.forward(ids.int(), *owners)
+                with self.assertRaisesRegex(NotImplementedError, "MXFP8"):
+                    plan.forward(ids, object.__new__(MXFP8TensorStorage), owners[1])
+                with mock.patch(
+                    "transformer_engine.pytorch.eplb.FP8GlobalStateManager.is_fp8_enabled",
+                    return_value=True,
+                ), self.assertRaisesRegex(NotImplementedError, "BF16"):
+                    plan.forward(ids, *owners)
+
+                for step in (1, 2):
+                    invocation = plan.forward(ids, *owners)
+                    with self.assertRaisesRegex(RuntimeError, "outstanding"):
+                        plan.forward(ids, *owners)
+                    with self.assertRaisesRegex(RuntimeError, "after_fc1"):
+                        invocation.after_fc2()
+                    invocation.after_fc1()
+                    invocation.after_fc2()
+                    # Check both mappings by reading the actual weights at each physical ID.
+                    for i, physical in enumerate((invocation.fc1, invocation.fc2)):
+                        published = [torch.empty_like(physical) for _ in range(world)]
+                        dist.all_gather(published, physical)
+                        observed = torch.cat(published)[invocation.ids, 0, 0]
+                        self.assertTrue(torch.equal(observed.long(), ids + 10 * i))
+                        self.assertEqual(invocation.ids[:, 0].unique().numel(), 2)
+                    d1, d2 = invocation.begin_backward(*targets)
+                    # Cold experts contribute once. Each hot expert receives contributions
+                    # from both members, including the owner's own replica.
+                    for d, scale in ((d2, 2), (d1, 1)):
+                        d[0].add_(scale)
+                        d[3:].add_(scale * (rank + 1))
+                        if scale == 2:
+                            invocation.after_dw2()
+                    invocation.finish_backward()
+                    column_sum = 2 * (rank % width + 1) + width
+                    for scale, target in enumerate(targets, start=1):
+                        expected = target.new_tensor([1, column_sum, 0]) * step * scale + 0.25
+                        torch.testing.assert_close(
+                            target, expected[:, None, None].expand_as(target)
+                        )
+                invocation = plan.forward(ids, *owners)
+                invocation.after_fc1()
+                invocation.after_fc2()
+                owners[0].add_(1)
+                with self.assertRaisesRegex(RuntimeError, "modified"):
+                    invocation.begin_backward(*targets)
+                invocation.discard()
+
+            mismatched = [9, 1, 1] * world if rank == 0 else heat
+            with self.assertRaisesRegex(ValueError, "Inconsistent"):
+                ExpertReplication(dist.group.WORLD, group, mismatched, 7)
+        finally:
+            dist.destroy_process_group(group)
+
+
 def _init_distributed():
     dist.init_process_group(backend="nccl")
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
@@ -2955,6 +3047,7 @@ if __name__ == "__main__":
         loader.testMethodPrefix = name_filter
     suite = unittest.TestSuite(
         (
+            loader.loadTestsFromTestCase(TestExpertReplication),
             loader.loadTestsFromTestCase(TestEP),
             loader.loadTestsFromTestCase(TestMoeEpSequential),
         )

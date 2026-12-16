@@ -954,3 +954,75 @@ Leave ``NCCL_EP_HT_COMBINE_PUSH_LAST_CHUNK_SMS`` unset at group creation.
 ``ep_supports_shared_combine()`` checks the loaded NCCL EP capability.
 TE also validates the bound handle and communication policy before enqueueing
 the forward combine chain.
+
+Static BF16 expert replication
+-------------------------------
+
+For a stable routing skew, a layer can distribute the work of a popular
+expert across multiple ranks. The PyTorch helper
+``transformer_engine.pytorch.eplb.ExpertReplication`` selects one expert
+per owner using a calibration histogram. It preserves the order and
+probabilities of the top-k choices. Its only persistent training state
+is the original set of logical experts, owned and updated by the caller.
+
+Create a separate NCCL group for each column of ranks, in the same order
+on all processes. For example, with 16 EP ranks and four replicas, one
+column consists of EP ranks 0, 4, 8 and 12. Each owner keeps 24 experts
+in a 384-expert layer. Every rank also receives four slots at the end of
+the two weight tensors, one for each column member's chosen expert.
+For those experts the physical destination row is the local token index
+plus the EP rank, modulo the replica count. All their calls, including
+local ones, use the additional slots. The other experts stay at home.
+
+Construct a plan per layer before EP initialization. Pass a list of
+global counts indexed by logical ID, identical on every rank. Bootstrap
+EP with ``plan.slots * ep_size`` experts and sufficient receive capacity
+for the remapped routes. Include each physical slot's alignment padding.
+A logical histogram alone cannot bound the busiest physical rank, since
+the mapping also depends on token order. Use ``plan.remap(ids)`` on
+representative routes to measure the physical distribution. All layers
+sharing an EP backend must agree on the physical layout and capacity.
+
+Use the following order on the stream that created the plan. IDs must
+be dense, distinct per token and in logical range. Pass ordinary BF16
+weights and FP32 owner gradient buffers. FP8 execution and quantized
+primary weights, including MXFP8, are unsupported.
+
+.. code-block:: python
+
+   from transformer_engine.pytorch.eplb import ExpertReplication
+
+   plan = ExpertReplication(ep_group, column_group, counts, max_tokens)
+   # After EP bootstrap, for each forward/backward pair:
+   call = plan.forward(ids, w1, w2)
+   # Dispatch and FC1 use call.ids and call.fc1.
+   call.after_fc1()
+   # Combine and FC2 can now read call.fc2.
+   call.after_fc2()
+   dw1, dw2 = call.begin_backward(owner_dw1, owner_dw2)
+   # Combine backward writes dw2 with accumulate_weight_grad=True.
+   call.after_dw2()
+   # Dispatch backward writes dw1 with accumulate_weight_grad=True.
+   call.finish_backward()
+
+By default, the weight transfers overlap route remapping and FC1.
+The second weight gradient returns during the first layer's backward.
+Set ``overlap=False`` for a serial reference. Both schedules sum replica
+gradients with FP32 reduce-scatter and add them once to existing owner
+gradients. Consume the gradients on the caller's stream after
+``finish_backward()``. For forward-only work call ``discard()`` after
+``after_fc2()``. Keep the weights unchanged and retain the process groups
+until completion. A plan accepts one outstanding call in eager mode.
+
+By default the plan allocates independent physical tensors. This preserves
+optimizer and gradient-bucket storage and costs one full physical copy
+of each weight until backward, plus transient gradient space. Applications
+that own contiguous physical buffers can instead call ``plan.bind_storage``
+once with both weights followed by both gradients. The leading
+``plan.owned`` rows of each buffer must then be the original parameter or
+gradient views. Reserve the suffix exclusively for the plan. Both backward
+GEMMs must accumulate to preserve previous microbatches.
+
+See ``benchmarks/benchmark_expert_replication.py`` for a standalone
+distributed comparison. Uniform routes can be slower with replication
+because weight and gradient transfers still run.
